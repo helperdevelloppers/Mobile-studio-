@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Battery,
+  BatteryCharging,
+  Play,
+  Settings,
+  Upload,
+} from 'lucide-react';
 import { AudioCaptureEngine } from './engine/AudioCaptureEngine';
 import {
   buildRecordingFilename,
   detectSupportedCodecs,
+  formatDuration,
 } from './engine/codecSupport';
 import { MediaSourceRegistry } from './engine/MediaSourceRegistry';
 import { SceneCompositor } from './engine/SceneCompositor';
@@ -10,10 +18,10 @@ import { loadSceneCollections, saveSceneCollections } from './engine/sceneStorag
 import { AddSourceModal } from './components/AddSourceModal';
 import { AndroidProjectView } from './components/AndroidProjectView';
 import { AudioMixerView } from './components/AudioMixerView';
-import { LeftRail } from './components/LeftRail';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { RecordingsView } from './components/RecordingsView';
 import { StreamingView } from './components/StreamingView';
+import { StudioSidebar } from './components/StudioSidebar';
 import { StudioWorkspace, type InspectorTab } from './components/StudioWorkspace';
 import { StreamEngine } from './engine/StreamEngine';
 import {
@@ -96,8 +104,7 @@ export default function App() {
   const [studioMode, setStudioMode] = useState<StudioMode>('studio');
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('sources');
-  const [deckLocked, setDeckLocked] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [batteryInfo, setBatteryInfo] = useState<{ level: number; charging: boolean } | null>(null);
   const [streamConfig, setStreamConfig] = useState<StreamConfig>(INITIAL_STREAM_CONFIG);
   const [streamState, setStreamState] = useState<StreamRuntimeState>(INITIAL_STREAM_STATE);
   const [previewSceneId, setPreviewSceneId] = useState<string>(
@@ -106,7 +113,6 @@ export default function App() {
   const [transitionConfig, setTransitionConfig] = useState<TransitionConfig>(
     DEFAULT_TRANSITION_CONFIG
   );
-  const [tBarValue, setTBarValue] = useState(0);
   const [hasCustomStinger, setHasCustomStinger] = useState(false);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
@@ -172,9 +178,48 @@ export default function App() {
   }, [audioTracksSettings]);
 
   useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    const nav = navigator as Navigator & {
+      getBattery?: () => Promise<{
+        level: number;
+        charging: boolean;
+        addEventListener: (event: string, listener: () => void) => void;
+        removeEventListener: (event: string, listener: () => void) => void;
+      }>;
+    };
+    if (typeof nav.getBattery !== 'function') return;
+    let active = true;
+    let batteryRef: {
+      level: number;
+      charging: boolean;
+      addEventListener: (event: string, listener: () => void) => void;
+      removeEventListener: (event: string, listener: () => void) => void;
+    } | null = null;
+    const sync = () => {
+      if (!active || !batteryRef) return;
+      setBatteryInfo({
+        level: Math.round(batteryRef.level * 100),
+        charging: batteryRef.charging,
+      });
+    };
+    nav
+      .getBattery()
+      .then((bat) => {
+        if (!active) return;
+        batteryRef = bat;
+        sync();
+        bat.addEventListener('levelchange', sync);
+        bat.addEventListener('chargingchange', sync);
+      })
+      .catch(() => {
+        // Battery API unavailable or restricted
+      });
+    return () => {
+      active = false;
+      if (batteryRef) {
+        batteryRef.removeEventListener('levelchange', sync);
+        batteryRef.removeEventListener('chargingchange', sync);
+      }
+    };
   }, []);
 
   const activeCollection = useMemo(
@@ -274,7 +319,6 @@ export default function App() {
             if (swapPreviewRef.current) {
               setPreviewSceneId(fromSceneId);
             }
-            setTBarValue(0);
           },
         }
       );
@@ -479,7 +523,6 @@ export default function App() {
         }
       } else {
         setPreviewSceneId(sceneId);
-        setTBarValue(0);
       }
     },
     [studioMode, programScene.id, transitionConfig, mutateActiveCollection]
@@ -509,19 +552,6 @@ export default function App() {
     [programScene.id, transitionConfig]
   );
 
-  const handleChangeTBar = useCallback(
-    (value: number) => {
-      setTBarValue(value);
-      setShowTestCard(false);
-      compositorRef.current?.setManualTransitionProgress(
-        programScene.id,
-        previewScene.id,
-        transitionConfig,
-        value
-      );
-    },
-    [programScene.id, previewScene.id, transitionConfig]
-  );
 
   const handleLoadLumaMask = useCallback(async (file: File) => {
     try {
@@ -1424,17 +1454,12 @@ export default function App() {
     [handleUpdateTrackSettings]
   );
 
-  const handleToggleFullscreen = useCallback(() => {
-    if (!document.fullscreenElement) {
-      void document.documentElement.requestFullscreen?.().catch(() => {
-        // Fullscreen may be restricted inside iframe
-      });
-    } else {
-      void document.exitFullscreen?.().catch(() => {
-        // Ignore exit error
-      });
-    }
-  }, []);
+  const handleChangeTrackVolume = useCallback(
+    (trackId: string, volume: number) => {
+      handleUpdateTrackSettings(trackId, { volume });
+    },
+    [handleUpdateTrackSettings]
+  );
 
   const handleToggleStream = useCallback(async () => {
     const engine = streamEngineRef.current;
@@ -1497,86 +1522,225 @@ export default function App() {
   }, [streamState.status, streamConfig, ensureAudioEngine, fpsPreset, supportedCodecs, selectedMimeType]);
 
   const isStreaming = streamState.status === 'live' || streamState.status === 'connecting';
+  const isLive = streamState.status === 'live';
+  const headerTimerSec = isLive
+    ? streamState.elapsedSeconds
+    : isRecording
+      ? recordingSeconds
+      : 0;
+  const headerBitrateMbps = (
+    isLive && streamState.measuredKbps > 0
+      ? streamState.measuredKbps / 1000
+      : bitrate / 1_000_000
+  ).toFixed(1);
+  const displayFps = measuredFps > 0 ? Math.round(measuredFps) : fpsPreset;
+
+  const openInspectorAt = (tab: InspectorTab) => {
+    setActiveTab('studio');
+    setInspectorTab(tab);
+    setInspectorOpen(true);
+  };
+
+  const handleSelectSidebarTab = (tab: AppTab) => {
+    if (tab === 'studio') {
+      setInspectorOpen(false);
+      if (studioMode === 'multiview') {
+        setStudioMode('studio');
+      }
+    }
+    setActiveTab(tab);
+  };
+
+  const handleSelectMulticam = () => {
+    setActiveTab('studio');
+    setInspectorOpen(false);
+    setStudioMode((prev) => (prev === 'multiview' ? 'studio' : 'multiview'));
+  };
 
   return (
-    <div className="flex min-h-screen bg-[#050608] text-[#e8edf5]">
-      <LeftRail
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        recordingsCount={recordedAssets.length}
-        isStreaming={isStreaming}
-        showTestCard={showTestCard}
-        deckLocked={deckLocked}
-        isFullscreen={isFullscreen}
-        onToggleTestCard={() => setShowTestCard((v) => !v)}
-        onOpenScenesDrawer={() => {
-          setInspectorTab('scenes');
-          setInspectorOpen(true);
-        }}
-        onToggleDeckLock={() => setDeckLocked((v) => !v)}
-        onToggleFullscreen={handleToggleFullscreen}
-      />
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0c0c12] text-[#f4f4f8]">
+      {/* Top Broadcast Header */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[#202032] bg-[#11111a] px-3 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#7c3aed] shadow-[0_0_16px_rgba(124,58,237,0.45)]">
+            <Play className="h-4 w-4 fill-white text-white" />
+          </div>
+          <span className="truncate text-[15px] font-bold tracking-tight text-white sm:text-[17px]">
+            Studio Mobile
+          </span>
+        </div>
 
-      {/* Keep StudioWorkspace mounted so active WebGL rendering, recording & live streaming survive tab switches */}
-      <div className={activeTab === 'studio' ? 'flex min-w-0 flex-1 flex-col' : 'hidden'}>
-        <StudioWorkspace
-          canvasRef={canvasRef}
+        <div className="flex items-center gap-1.5 sm:gap-2.5">
+          {/* Real status pill */}
+          {isLive ? (
+            <button
+              type="button"
+              onClick={() => setActiveTab('stream')}
+              className="flex items-center gap-1.5 rounded-full border border-[#22c55e]/30 bg-[#10291c] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#4ade80] transition-colors hover:bg-[#143524] sm:px-3"
+            >
+              <span className="h-2 w-2 animate-pulse rounded-full bg-[#22c55e]" />
+              EN DIRECT
+            </button>
+          ) : streamState.status === 'connecting' ? (
+            <button
+              type="button"
+              onClick={() => setActiveTab('stream')}
+              className="flex items-center gap-1.5 rounded-full border border-[#f59e0b]/35 bg-[#2a2010] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#fbbf24] sm:px-3"
+            >
+              <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b]" />
+              CONNEXION
+            </button>
+          ) : isRecording ? (
+            <button
+              type="button"
+              onClick={() => setActiveTab('studio')}
+              className="flex items-center gap-1.5 rounded-full border border-[#ef4444]/40 bg-[#2d1418] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#f87171] sm:px-3"
+            >
+              <span className="h-2 w-2 animate-pulse rounded-full bg-[#ef4444]" />
+              REC
+            </button>
+          ) : (
+            <span className="flex items-center gap-1.5 rounded-full border border-[#27273b] bg-[#181824] px-2.5 py-1 text-[11px] font-semibold tracking-wide text-[#9898b0] sm:px-3">
+              <span className="h-2 w-2 rounded-full bg-[#5b5b75]" />
+              <span className="hidden sm:inline">HORS LIGNE</span>
+              <span className="sm:hidden">PRÊT</span>
+            </span>
+          )}
+
+          {/* Real duration timer */}
+          <span
+            className={`hidden rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 font-mono text-[12px] tabular-nums sm:inline-flex ${
+              headerTimerSec > 0 ? 'text-white' : 'text-[#7c7c96]'
+            }`}
+          >
+            {formatDuration(headerTimerSec)}
+          </span>
+
+          {/* Real resolution & FPS */}
+          <span className="hidden rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] lg:inline-flex">
+            {resolution} · {displayFps} FPS
+          </span>
+
+          {/* Measured bitrate when live, encoder target otherwise */}
+          <span
+            title={
+              isLive
+                ? 'Débit montant mesuré en temps réel'
+                : 'Débit vidéo configuré pour l’encodage'
+            }
+            className="hidden items-center gap-1 rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] md:inline-flex"
+          >
+            <Upload
+              className={`h-3.5 w-3.5 ${
+                isLive || isRecording ? 'text-[#22c55e]' : 'text-[#7c7c96]'
+              }`}
+            />
+            {headerBitrateMbps} Mbps
+          </span>
+
+          {/* Real battery readout via Battery Status API — hidden if unsupported */}
+          {batteryInfo !== null && (
+            <span
+              title="Niveau de batterie réel de l’appareil"
+              className="hidden items-center gap-1.5 rounded-full border border-[#27273b] bg-[#181824] px-2.5 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] sm:inline-flex"
+            >
+              {batteryInfo.charging ? (
+                <BatteryCharging className="h-4 w-4 text-[#22c55e]" />
+              ) : (
+                <Battery
+                  className={`h-4 w-4 ${
+                    batteryInfo.level <= 20 ? 'text-[#ef4444]' : 'text-[#22c55e]'
+                  }`}
+                />
+              )}
+              {batteryInfo.level}%
+            </span>
+          )}
+
+          {/* Settings button */}
+          <button
+            type="button"
+            onClick={() => openInspectorAt('base')}
+            aria-label="Réglages vidéo et encodeur"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27273b] bg-[#181824] text-[#b4b4cc] transition-colors hover:border-[#7c3aed]/60 hover:bg-[#202033] hover:text-white"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <StudioSidebar
+          activeTab={activeTab}
           studioMode={studioMode}
-          onSelectStudioMode={setStudioMode}
           inspectorOpen={inspectorOpen}
           inspectorTab={inspectorTab}
-          onSetInspectorOpen={setInspectorOpen}
-          onSetInspectorTab={setInspectorTab}
-          deckLocked={deckLocked}
-          collections={collections}
-          activeCollection={activeCollection}
-          programScene={programScene}
-          previewScene={previewScene}
-          editableScene={activeScene}
-          selectedSourceId={selectedSourceId}
-          showTestCard={showTestCard}
-          showGuides={showGuides}
-          orientation={orientation}
-          resolution={resolution}
-          outputWidth={outputWidth}
-          outputHeight={outputHeight}
-          fpsPreset={fpsPreset}
-          measuredFps={measuredFps}
-          bitrate={bitrate}
-          supportedCodecs={supportedCodecs}
-          selectedMimeType={selectedMimeType}
-          devices={devices}
-          selectedAudioDeviceId={selectedAudioDeviceId}
-          audioActive={audioActive}
-          audioMuted={audioMuted}
-          audioGain={audioGain}
-          testToneEnabled={testToneEnabled}
-          audioMetrics={audioMetrics}
-          audioSampleRate={audioSampleRate}
-          mixerTracks={mixerTracks}
-          glRendererName={glRendererName}
-          isRecording={isRecording}
-          recordingSeconds={recordingSeconds}
-          recordedBytes={recordedBytes}
-          recordingError={recordingError}
-          snapshotFeedback={snapshotFeedback}
-          streamState={streamState}
-          onOpenStreamTab={() => setActiveTab('stream')}
-          onOpenMixerTab={() => setActiveTab('mixer')}
-          onToggleTrackMute={handleToggleTrackMute}
-          transitionConfig={transitionConfig}
-          tBarValue={tBarValue}
-          hasCustomStinger={hasCustomStinger}
-          onUpdateTransitionConfig={(patch) =>
-            setTransitionConfig((prev) => ({ ...prev, ...patch }))
-          }
-          onTriggerCut={handleTriggerCut}
-          onTriggerTransition={handleTriggerTransition}
-          onTakeSceneDirect={handleTakeSceneDirect}
-          onChangeTBar={handleChangeTBar}
-          onLoadLumaMask={(file) => void handleLoadLumaMask(file)}
-          onLoadStingerVideo={(file) => void handleLoadStingerVideo(file)}
-          onClearStingerVideo={handleClearStingerVideo}
+          isStreaming={isStreaming}
+          recordingsCount={recordedAssets.length}
+          onSelectTab={handleSelectSidebarTab}
+          onSelectMulticam={handleSelectMulticam}
+          onOpenInspector={openInspectorAt}
+        />
+
+        {/* Keep StudioWorkspace mounted so active WebGL rendering, recording & live streaming survive tab switches */}
+        <div className={activeTab === 'studio' ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'hidden'}>
+          <StudioWorkspace
+            canvasRef={canvasRef}
+            studioMode={studioMode}
+            onSelectStudioMode={setStudioMode}
+            inspectorOpen={inspectorOpen}
+            inspectorTab={inspectorTab}
+            onSetInspectorOpen={setInspectorOpen}
+            onSetInspectorTab={setInspectorTab}
+            collections={collections}
+            activeCollection={activeCollection}
+            programScene={programScene}
+            previewScene={previewScene}
+            editableScene={activeScene}
+            selectedSourceId={selectedSourceId}
+            showTestCard={showTestCard}
+            showGuides={showGuides}
+            orientation={orientation}
+            resolution={resolution}
+            outputWidth={outputWidth}
+            outputHeight={outputHeight}
+            fpsPreset={fpsPreset}
+            measuredFps={measuredFps}
+            bitrate={bitrate}
+            supportedCodecs={supportedCodecs}
+            selectedMimeType={selectedMimeType}
+            devices={devices}
+            selectedAudioDeviceId={selectedAudioDeviceId}
+            audioActive={audioActive}
+            audioMuted={audioMuted}
+            audioGain={audioGain}
+            testToneEnabled={testToneEnabled}
+            audioMetrics={audioMetrics}
+            audioSampleRate={audioSampleRate}
+            mixerTracks={mixerTracks}
+            glRendererName={glRendererName}
+            isRecording={isRecording}
+            recordingSeconds={recordingSeconds}
+            recordedBytes={recordedBytes}
+            recordingError={recordingError}
+            snapshotFeedback={snapshotFeedback}
+            streamConfig={streamConfig}
+            streamState={streamState}
+            onOpenStreamTab={() => setActiveTab('stream')}
+            onOpenMixerTab={() => setActiveTab('mixer')}
+            onToggleTrackMute={handleToggleTrackMute}
+            onChangeTrackVolume={handleChangeTrackVolume}
+            transitionConfig={transitionConfig}
+            hasCustomStinger={hasCustomStinger}
+            onUpdateTransitionConfig={(patch) =>
+              setTransitionConfig((prev) => ({ ...prev, ...patch }))
+            }
+            onTriggerCut={handleTriggerCut}
+            onTriggerTransition={handleTriggerTransition}
+            onTakeSceneDirect={handleTakeSceneDirect}
+            onLoadLumaMask={(file) => void handleLoadLumaMask(file)}
+            onLoadStingerVideo={(file) => void handleLoadStingerVideo(file)}
+            onClearStingerVideo={handleClearStingerVideo}
           onRegisterPreviewCanvas={handleRegisterPreviewCanvas}
           onRegisterMultiviewCanvas={handleRegisterMultiviewCanvas}
           onSelectCollection={(id) => {
@@ -1639,7 +1803,7 @@ export default function App() {
       </div>
 
       {activeTab === 'mixer' && (
-        <div className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[#0e1014]">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0c0c12]">
           <AudioMixerView
             tracks={mixerTracks}
             masterMetrics={audioMetrics}
@@ -1659,7 +1823,7 @@ export default function App() {
       )}
 
       {activeTab === 'stream' && (
-        <div className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[#0e1014]">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0c0c12]">
           <StreamingView
             config={streamConfig}
             state={streamState}
@@ -1673,7 +1837,7 @@ export default function App() {
       )}
 
       {activeTab === 'recordings' && (
-        <div className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[#0e1014]">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0c0c12]">
           <RecordingsView
             assets={recordedAssets}
             onDelete={handleDeleteAsset}
@@ -1683,14 +1847,15 @@ export default function App() {
       )}
 
       {activeTab === 'android' && (
-        <div className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[#0e1014]">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0c0c12]">
           <AndroidProjectView />
         </div>
       )}
+      </div>
 
       <MobileBottomNav
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectSidebarTab}
         recordingsCount={recordedAssets.length}
         isStreaming={isStreaming}
       />

@@ -1,32 +1,37 @@
-import { useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
   ArrowDown,
+  ArrowRight,
   ArrowUp,
-  ArrowUpFromLine,
   Camera,
-  ChevronLeft,
-  ChevronRight,
-  Circle,
   Copy,
   Eye,
   EyeOff,
+  Film,
   FolderOpen,
-  Grid3x3,
+  Globe,
+  Headphones,
+  Image as ImageIcon,
+  Layers,
   Lock,
-  PanelRightClose,
-  PanelRightOpen,
+  Mic,
+  Minus,
+  MonitorUp,
+  Music,
+  Palette,
   Pencil,
   Plus,
   Radio,
   RectangleHorizontal,
   RectangleVertical,
-  Scissors,
-  SlidersHorizontal,
+  Settings,
   Square,
   Trash2,
+  Type,
   Unlock,
   Volume2,
   VolumeX,
+  Wifi,
   X,
 } from 'lucide-react';
 import type { MixerTrackInfo } from '../types/audio';
@@ -35,9 +40,10 @@ import {
   type SceneCollection,
   type SceneItem,
   type SourceTransform,
+  type SourceType,
   type StudioSource,
 } from '../types/scenes';
-import type { StreamRuntimeState } from '../types/streaming';
+import type { StreamConfig, StreamRuntimeState } from '../types/streaming';
 import type {
   AudioMetrics,
   BitratePreset,
@@ -52,9 +58,11 @@ import {
   TRANSITION_CATALOG,
   type StudioMode,
   type TransitionConfig,
+  type TransitionType,
 } from '../types/transitions';
-import { formatBytes, formatDuration } from '../engine/codecSupport';
+import { formatDuration } from '../engine/codecSupport';
 import { CanvasTransformOverlay } from './CanvasTransformOverlay';
+import { LedVuBar } from './LedVuBar';
 import { SourceInspector } from './SourceInspector';
 import { TransitionPanel } from './TransitionPanel';
 import { VuMeter } from './VuMeter';
@@ -69,7 +77,6 @@ interface StudioWorkspaceProps {
   inspectorTab: InspectorTab;
   onSetInspectorOpen: (open: boolean) => void;
   onSetInspectorTab: (tab: InspectorTab) => void;
-  deckLocked: boolean;
   collections: SceneCollection[];
   activeCollection: SceneCollection;
   programScene: SceneItem;
@@ -102,19 +109,19 @@ interface StudioWorkspaceProps {
   recordedBytes: number;
   recordingError: string | null;
   snapshotFeedback: string | null;
+  streamConfig: StreamConfig;
   streamState: StreamRuntimeState;
   onOpenStreamTab: () => void;
   onOpenMixerTab: () => void;
   onToggleTrackMute: (trackId: string) => void;
+  onChangeTrackVolume: (trackId: string, volume: number) => void;
   // Transition / Régie props
   transitionConfig: TransitionConfig;
-  tBarValue: number;
   hasCustomStinger: boolean;
   onUpdateTransitionConfig: (patch: Partial<TransitionConfig>) => void;
   onTriggerCut: () => void;
   onTriggerTransition: () => void;
   onTakeSceneDirect: (sceneId: string) => void;
-  onChangeTBar: (value: number) => void;
   onLoadLumaMask: (file: File) => void;
   onLoadStingerVideo: (file: File) => void;
   onClearStingerVideo: () => void;
@@ -173,151 +180,56 @@ interface StudioWorkspaceProps {
   onCaptureSnapshot: () => void;
 }
 
-/** Live mini-monitor thumbnail for the switcher bank grid */
-function SceneBankTile({
-  scene,
-  isProgram,
-  isPreview,
-  locked,
-  onRegister,
-  onPreview,
-  onTakeDirect,
-}: {
-  scene: SceneItem;
-  isProgram: boolean;
-  isPreview: boolean;
-  locked: boolean;
-  onRegister: (sceneId: string, canvas: HTMLCanvasElement | null) => void;
-  onPreview: () => void;
-  onTakeDirect: () => void;
-}) {
-  const tileRef = useRef<HTMLCanvasElement | null>(null);
+const SOURCE_ICON_MAP: Record<SourceType, typeof Camera> = {
+  camera: Camera,
+  uvc_camera: Camera,
+  image: ImageIcon,
+  slideshow: ImageIcon,
+  video: Film,
+  audio: Music,
+  text: Type,
+  color: Palette,
+  browser: Globe,
+  screen: MonitorUp,
+  internal_audio: Headphones,
+  network_stream: Wifi,
+  group: Layers,
+  nested_scene: Layers,
+};
 
-  useEffect(() => {
-    onRegister(scene.id, tileRef.current);
-    return () => onRegister(scene.id, null);
-  }, [scene.id, onRegister]);
+const QUICK_TRANSITIONS: { type: TransitionType; label: string }[] = [
+  { type: 'cut', label: 'Cut' },
+  { type: 'fade', label: 'Fondu' },
+  { type: 'wipe', label: 'Wipe' },
+  { type: 'slide', label: 'Glisse' },
+  { type: 'luma_wipe', label: 'Luma' },
+  { type: 'stinger', label: 'Stinger' },
+];
 
-  return (
-    <div
-      className={`group relative aspect-video overflow-hidden rounded-lg bg-[#050608] transition-all ${
-        isProgram
-          ? 'ring-2 ring-[#ef4444]'
-          : isPreview
-            ? 'ring-2 ring-[#22c55e]'
-            : 'ring-1 ring-[#232936] hover:ring-[#404b61]'
-      }`}
-    >
-      <button
-        type="button"
-        disabled={locked}
-        onClick={onPreview}
-        onDoubleClick={onTakeDirect}
-        className="block h-full w-full disabled:cursor-not-allowed"
-        title={`${scene.name} — Clic : Aperçu · Double-clic : Antenne`}
-      >
-        <canvas
-          ref={tileRef}
-          width={320}
-          height={180}
-          className="block h-full w-full object-cover"
-        />
-      </button>
+const DURATION_PRESETS = [300, 500, 1000, 1500, 2000, 3000];
 
-      {/* Top-left quick take button matching reference thumbnail deck */}
-      <button
-        type="button"
-        disabled={locked || isProgram}
-        onClick={onTakeDirect}
-        title="Envoyer directement au Programme (PGM)"
-        aria-label={`Envoyer ${scene.name} à l'antenne`}
-        className="absolute left-1.5 top-1.5 inline-flex h-6 w-6 items-center justify-center rounded bg-black/70 text-[#d8e0ec] ring-1 ring-white/15 backdrop-blur-sm transition-colors hover:bg-[#dc2626] hover:text-white disabled:opacity-35"
-      >
-        <ArrowUpFromLine className="h-3 w-3" />
-      </button>
-
-      {/* Bottom-left minimal dark label tag matching reference */}
-      <div className="pointer-events-none absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-[#e8edf5] backdrop-blur-sm">
-        {isProgram && <span className="h-1.5 w-1.5 rounded-full bg-[#ef4444]" />}
-        {!isProgram && isPreview && <span className="h-1.5 w-1.5 rounded-full bg-[#22c55e]" />}
-        <span className="max-w-[110px] truncate">{scene.name}</span>
-      </div>
-    </div>
-  );
+function linearToDbLabel(linear: number, muted: boolean): string {
+  if (muted || linear <= 0.001) return '−∞ dB';
+  const db = 20 * Math.log10(linear);
+  return `${db >= 0 ? '' : ''}${db.toFixed(1)} dB`;
 }
 
-/** Tactile vertical broadcast T-Bar slider matching reference switcher deck */
-function VerticalTBar({
-  value,
-  disabled,
-  onChange,
+/** Live mini-monitor canvas registered into SceneCompositor */
+function LiveSceneCanvas({
+  sceneId,
+  onRegister,
+  className,
 }: {
-  value: number;
-  disabled: boolean;
-  onChange: (value: number) => void;
+  sceneId: string;
+  onRegister: (sceneId: string, canvas: HTMLCanvasElement | null) => void;
+  className?: string;
 }) {
-  const railRef = useRef<HTMLDivElement | null>(null);
-  const draggingRef = useRef(false);
-
-  const updateFromClientY = (clientY: number) => {
-    const rect = railRef.current?.getBoundingClientRect();
-    if (!rect || rect.height <= 0) return;
-    const norm = 1 - (clientY - rect.top) / rect.height;
-    onChange(Math.max(0, Math.min(1, norm)));
-  };
-
-  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (disabled) return;
-    draggingRef.current = true;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    updateFromClientY(e.clientY);
-  };
-
-  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current || disabled) return;
-    updateFromClientY(e.clientY);
-  };
-
-  const handlePointerUp = () => {
-    draggingRef.current = false;
-  };
-
-  return (
-    <div
-      ref={railRef}
-      role="slider"
-      tabIndex={disabled ? -1 : 0}
-      aria-label="Barre de transition verticale T-Bar"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={Math.round(value * 100)}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
-      className={`relative flex h-full min-h-[96px] w-10 touch-none select-none flex-col items-center justify-center rounded-xl bg-[#0b0d11] ring-1 ring-[#252b38] ${
-        disabled ? 'cursor-not-allowed opacity-40' : 'cursor-ns-resize'
-      }`}
-    >
-      {/* Center groove & tick */}
-      <div className="h-[78%] w-1.5 rounded-full bg-[#1e2430]" />
-      <div className="pointer-events-none absolute top-1/2 h-px w-4 -translate-y-1/2 bg-[#3d475c]" />
-      <span className="pointer-events-none absolute top-1 text-[8px] font-mono text-[#7b869a]">
-        PGM
-      </span>
-      <span className="pointer-events-none absolute bottom-1 text-[8px] font-mono text-[#7b869a]">
-        PVW
-      </span>
-
-      {/* Tactile handle knob */}
-      <div
-        className="pointer-events-none absolute left-1 right-1 flex h-4 -translate-y-1/2 items-center justify-center rounded bg-[#2d3546] shadow-md ring-1 ring-white/25"
-        style={{ top: `${(1 - value) * 76 + 12}%` }}
-      >
-        <div className="h-0.5 w-4 rounded-full bg-[#e8edf5]/80" />
-      </div>
-    </div>
-  );
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    onRegister(sceneId, ref.current);
+    return () => onRegister(sceneId, null);
+  }, [sceneId, onRegister]);
+  return <canvas ref={ref} width={288} height={162} className={className} />;
 }
 
 export function StudioWorkspace(props: StudioWorkspaceProps) {
@@ -326,7 +238,6 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
     studioMode,
     inspectorOpen,
     inspectorTab,
-    deckLocked,
     collections,
     activeCollection,
     programScene,
@@ -340,7 +251,6 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
     outputWidth,
     outputHeight,
     fpsPreset,
-    measuredFps,
     bitrate,
     supportedCodecs,
     selectedMimeType,
@@ -356,12 +266,11 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
     glRendererName,
     isRecording,
     recordingSeconds,
-    recordedBytes,
     recordingError,
     snapshotFeedback,
+    streamConfig,
     streamState,
     transitionConfig,
-    tBarValue,
     hasCustomStinger,
   } = props;
 
@@ -369,17 +278,7 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
   const [editingSceneName, setEditingSceneName] = useState('');
   const [editingCollection, setEditingCollection] = useState(false);
   const [collectionDraft, setCollectionDraft] = useState('');
-  const [clockText, setClockText] = useState(() =>
-    new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
-  );
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setClockText(new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }));
-    }, 15_000);
-    return () => window.clearInterval(id);
-  }, []);
 
   useEffect(() => {
     props.onRegisterPreviewCanvas(studioMode === 'studio' ? previewCanvasRef.current : null);
@@ -388,23 +287,13 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
     };
   }, [studioMode, props.onRegisterPreviewCanvas]);
 
-  const activeCodec =
-    supportedCodecs.find((c) => c.mimeType === selectedMimeType) ?? supportedCodecs[0] ?? null;
   const hasMp4Support = supportedCodecs.some((c) => c.isMp4);
   const selectedSource =
     editableScene.sources.find((s) => s.id === selectedSourceId) ?? null;
-  const transitionInfo =
-    TRANSITION_CATALOG.find((t) => t.type === transitionConfig.type) ?? TRANSITION_CATALOG[1];
   const sourcesTopToBottom = [...editableScene.sources].reverse();
   const canTransition = programScene.id !== previewScene.id;
-  const isStreaming = streamState.status === 'live' || streamState.status === 'connecting';
-
-  const currentColIdx = collections.findIndex((c) => c.id === activeCollection.id);
-  const cycleCollection = (delta: -1 | 1) => {
-    if (collections.length <= 1) return;
-    const nextIdx = (currentColIdx + delta + collections.length) % collections.length;
-    props.onSelectCollection(collections[nextIdx].id);
-  };
+  const isStreaming = streamState.status === 'live';
+  const isConnecting = streamState.status === 'connecting';
 
   const beginRenameScene = (scene: SceneItem) => {
     setEditingSceneId(scene.id);
@@ -418,144 +307,49 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
     setEditingSceneId(null);
   };
 
+  const stepDuration = (deltaMs: number) => {
+    const next = Math.max(100, Math.min(4000, transitionConfig.durationMs + deltaMs));
+    props.onUpdateTransitionConfig({ durationMs: next });
+  };
+
   const previewW = orientation === 'landscape' ? 640 : 360;
   const previewH = orientation === 'landscape' ? 360 : 640;
 
-  // Compact audio mute tiles for the left bottom deck module (up to 6 real tracks)
-  const deckAudioTracks = mixerTracks.slice(0, 6);
+  const visibleMixerTracks = mixerTracks.slice(0, 4);
+
+  // Determine real connected statuses for Sortie card
+  const youtubeConnected = isStreaming && streamConfig.platform === 'youtube' && streamConfig.transport === 'rtmp_relay';
+  const rtmpConnected = isStreaming && (streamConfig.platform !== 'youtube' || streamConfig.transport === 'whip');
 
   return (
-    <div className="relative flex flex-1 min-h-0 flex-col bg-[#050608] lg:flex-row">
-      {/* Main Broadcast Switcher Console */}
-      <div className="flex min-w-0 flex-1 flex-col justify-between gap-2.5 p-2.5 pb-16 sm:p-3 md:pb-3">
-        {/* Ultra-slim tablet status strip (inspired by reference top edge) */}
-        <header className="flex h-8 shrink-0 items-center justify-between gap-3 px-1 text-[11px] text-[#8e98aa]">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span className="font-semibold text-[#e8edf5] whitespace-nowrap">Studio Mobile</span>
-            <span className="hidden truncate text-[#6f7b91] sm:inline">
-              {activeCollection.name}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2.5 font-mono tabular-nums whitespace-nowrap">
-            <span className="hidden sm:inline">
-              {outputWidth}×{outputHeight}
-            </span>
-            <span>{measuredFps} IPS</span>
-            <span className="hidden lg:inline">{activeCodec?.shortLabel ?? ''}</span>
-            <span className="text-[#c7d0e0]">{clockText}</span>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {isRecording && (
-              <span className="inline-flex items-center gap-1 rounded bg-[#dc2626] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums">
-                <span className="h-1.5 w-1.5 rounded-full bg-white" />
-                REC {formatDuration(recordingSeconds)}
-              </span>
-            )}
-            {isStreaming && (
-              <span className="inline-flex items-center gap-1 rounded bg-[#d97706] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#0a0c10] tabular-nums">
-                DIRECT {formatDuration(streamState.elapsedSeconds)}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => props.onSetInspectorOpen(!inspectorOpen)}
-              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium ring-1 transition-colors ${
-                inspectorOpen
-                  ? 'bg-[#1f2633] text-white ring-[#3b82f6]/50'
-                  : 'bg-[#12151c] text-[#b4bed0] ring-[#252b38] hover:text-white'
-              }`}
-            >
-              {inspectorOpen ? (
-                <PanelRightClose className="h-3.5 w-3.5" />
-              ) : (
-                <PanelRightOpen className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden sm:inline">Inspecteur</span>
-            </button>
-          </div>
-        </header>
-
-        {/* --- UPPER STAGE: DUAL PGM (LEFT) / PVW (RIGHT) MONITORS --- */}
-        <div
-          className={`grid w-full gap-2.5 ${
-            studioMode === 'studio'
-              ? 'grid-cols-1 sm:grid-cols-2'
-              : studioMode === 'multiview'
-                ? 'grid-cols-1 lg:grid-cols-12'
-                : 'grid-cols-1 place-items-center'
-          }`}
-        >
-          {/* PGM Monitor (ALWAYS mounted so recording & streaming never interrupt) */}
-          <div
-            className={`relative w-full overflow-hidden rounded-lg bg-black ${
-              isRecording || isStreaming
-                ? 'ring-2 ring-[#ef4444]'
-                : 'ring-1 ring-[#dc2626]/75'
-            } ${
-              studioMode === 'multiview'
-                ? 'lg:col-span-5'
-                : studioMode === 'simple'
-                  ? 'max-w-4xl'
-                  : ''
-            } ${orientation === 'landscape' ? 'aspect-video' : 'aspect-[9/16] max-h-[46vh] mx-auto max-w-[300px]'}`}
-          >
-            <canvas
-              ref={canvasRef}
-              width={outputWidth}
-              height={outputHeight}
-              className="block h-full w-full object-contain"
-            />
-
-            {studioMode === 'simple' && !showTestCard && !deckLocked && (
-              <CanvasTransformOverlay
-                sources={programScene.sources}
-                selectedSourceId={selectedSourceId}
-                showGuides={showGuides}
-                onSelectSource={(id) => {
-                  props.onSelectSource(id);
-                  if (id) {
-                    props.onSetInspectorTab('sources');
-                    props.onSetInspectorOpen(true);
-                  }
-                }}
-                onUpdateTransform={props.onUpdateTransform}
-              />
-            )}
-
-            {/* Minimal broadcast corner tags matching reference */}
-            <div className="pointer-events-none absolute bottom-2 left-2 flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[10px] font-bold tracking-wide text-white backdrop-blur-sm">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#ef4444]" />
-              <span>PGM</span>
-              <span className="font-normal text-[#cbd5e1]">
-                {showTestCard ? 'Mire' : programScene.name}
-              </span>
-            </div>
-
-            {isRecording && (
-              <div className="pointer-events-none absolute right-2 top-2 rounded bg-[#dc2626]/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums">
-                REC · {formatBytes(recordedBytes)}
-              </div>
-            )}
-          </div>
-
-          {/* PVW Monitor (right side in Studio Mode — matching reference screenshot!) */}
-          {studioMode === 'studio' && (
-            <div
-              className={`relative w-full overflow-hidden rounded-lg bg-black ring-1 ring-[#22c55e]/70 ${
-                orientation === 'landscape'
-                  ? 'aspect-video'
-                  : 'aspect-[9/16] max-h-[46vh] mx-auto max-w-[300px]'
-              }`}
-            >
-              <canvas
-                ref={previewCanvasRef}
-                width={previewW}
-                height={previewH}
-                className="block h-full w-full object-contain"
-              />
-              {!deckLocked && (
+    <div className="relative flex flex-1 min-h-0 flex-col bg-[#0c0c12] lg:flex-row">
+      {/* --- CENTER BROADCAST CONSOLE --- */}
+      <div className="flex min-w-0 flex-1 flex-col gap-3 p-2.5 pb-20 sm:p-3.5 md:pb-3.5">
+        {/* ROW 1: PREVIEW | CENTER TRANSITION COLUMN | PROGRAM */}
+        {studioMode !== 'multiview' ? (
+          <div className="grid grid-cols-1 items-stretch gap-2.5 lg:grid-cols-[1fr_84px_1fr]">
+            {/* Left: Preview Monitor */}
+            {studioMode === 'studio' && (
+              <div
+                className={`relative w-full overflow-hidden rounded-xl bg-black ring-1 ring-[#3a3a52] ${
+                  orientation === 'landscape'
+                    ? 'aspect-video'
+                    : 'mx-auto aspect-[9/16] max-h-[42vh] max-w-[260px]'
+                }`}
+              >
+                <canvas
+                  ref={previewCanvasRef}
+                  width={previewW}
+                  height={previewH}
+                  className="block h-full w-full object-contain"
+                />
+                {/* Crisp white framing corner brackets matching reference */}
+                <div className="pointer-events-none absolute inset-4 border-0">
+                  <span className="absolute left-0 top-0 h-5 w-5 border-l-2 border-t-2 border-white/65" />
+                  <span className="absolute right-0 top-0 h-5 w-5 border-r-2 border-t-2 border-white/65" />
+                  <span className="absolute bottom-0 left-0 h-5 w-5 border-b-2 border-l-2 border-white/65" />
+                  <span className="absolute bottom-0 right-0 h-5 w-5 border-b-2 border-r-2 border-white/65" />
+                </div>
                 <CanvasTransformOverlay
                   sources={previewScene.sources}
                   selectedSourceId={selectedSourceId}
@@ -569,74 +363,231 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                   }}
                   onUpdateTransform={props.onUpdateTransform}
                 />
+                <span className="pointer-events-none absolute left-2.5 top-2.5 rounded-md bg-black/65 px-2.5 py-0.5 text-[11px] font-semibold text-[#f4f4f8] backdrop-blur-sm">
+                  Preview
+                </span>
+              </div>
+            )}
+
+            {/* Center Transition Column (→ / Dropdown / Duration / Violet Cut) */}
+            {studioMode === 'studio' && (
+              <div className="flex flex-row items-center justify-center gap-2 rounded-xl bg-[#151520] p-2 ring-1 ring-[#27273a] lg:flex-col">
+                <button
+                  type="button"
+                  disabled={!canTransition}
+                  onClick={props.onTriggerTransition}
+                  title="Envoyer Preview vers Program avec la transition active"
+                  aria-label="Lancer la transition"
+                  className="inline-flex h-10 flex-1 items-center justify-center rounded-lg bg-[#232336] text-[#f4f4f8] ring-1 ring-[#353550] transition-colors hover:bg-[#32324d] disabled:opacity-40 lg:w-full lg:flex-none"
+                >
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+
+                <select
+                  aria-label="Type de transition"
+                  value={transitionConfig.type}
+                  onChange={(e) =>
+                    props.onUpdateTransitionConfig({ type: e.target.value as TransitionType })
+                  }
+                  className="h-9 flex-1 rounded-lg bg-[#1d1d2d] px-1.5 text-[11px] font-medium text-[#f4f4f8] ring-1 ring-[#32324a] focus:outline-none focus:ring-[#7c3aed] lg:w-full lg:flex-none"
+                >
+                  {TRANSITION_CATALOG.map((t) => (
+                    <option key={t.type} value={t.type}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Durée de la transition"
+                  value={
+                    DURATION_PRESETS.includes(transitionConfig.durationMs)
+                      ? transitionConfig.durationMs
+                      : 1000
+                  }
+                  onChange={(e) =>
+                    props.onUpdateTransitionConfig({ durationMs: Number(e.target.value) })
+                  }
+                  className="h-9 rounded-lg bg-[#1d1d2d] px-1.5 font-mono text-[11px] text-[#f4f4f8] ring-1 ring-[#32324a] focus:outline-none focus:ring-[#7c3aed] lg:w-full"
+                >
+                  {DURATION_PRESETS.map((ms) => (
+                    <option key={ms} value={ms}>
+                      {(ms / 1000).toFixed(1)} s
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  disabled={!canTransition}
+                  onClick={props.onTriggerCut}
+                  className="inline-flex h-10 flex-1 items-center justify-center rounded-lg bg-[#7c3aed] text-xs font-semibold text-white shadow-[0_0_12px_rgba(124,58,237,0.35)] transition-colors hover:bg-[#6d28d9] disabled:opacity-40 lg:w-full lg:flex-none"
+                >
+                  Cut
+                </button>
+              </div>
+            )}
+
+            {/* Right: Program Monitor (single persistent WebGL canvas NEVER unmounts!) */}
+            <div
+              className={`relative w-full overflow-hidden rounded-xl bg-black ${
+                isRecording || isStreaming
+                  ? 'ring-2 ring-[#ef4444]'
+                  : 'ring-1 ring-[#d4d4e4]/55'
+              } ${
+                studioMode === 'simple'
+                  ? 'mx-auto max-w-4xl lg:col-span-3'
+                  : ''
+              } ${
+                orientation === 'landscape'
+                  ? 'aspect-video'
+                  : 'mx-auto aspect-[9/16] max-h-[42vh] max-w-[260px]'
+              }`}
+            >
+              <canvas
+                ref={canvasRef}
+                width={outputWidth}
+                height={outputHeight}
+                className="block h-full w-full object-contain"
+              />
+              {studioMode === 'simple' && !showTestCard && (
+                <CanvasTransformOverlay
+                  sources={programScene.sources}
+                  selectedSourceId={selectedSourceId}
+                  showGuides={showGuides}
+                  onSelectSource={(id) => {
+                    props.onSelectSource(id);
+                    if (id) {
+                      props.onSetInspectorTab('sources');
+                      props.onSetInspectorOpen(true);
+                    }
+                  }}
+                  onUpdateTransform={props.onUpdateTransform}
+                />
               )}
 
-              <div className="pointer-events-none absolute bottom-2 left-2 flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[10px] font-bold tracking-wide text-white backdrop-blur-sm">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#22c55e]" />
-                <span>PVW</span>
-                <span className="font-normal text-[#cbd5e1]">{previewScene.name}</span>
-              </div>
-            </div>
-          )}
-
-          {/* Compact Multiview side list when explicitly switched to Multivue */}
-          {studioMode === 'multiview' && (
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:col-span-7">
-              {activeCollection.scenes.map((scene) => (
-                <SceneBankTile
-                  key={scene.id}
-                  scene={scene}
-                  isProgram={scene.id === programScene.id}
-                  isPreview={scene.id === previewScene.id}
-                  locked={deckLocked}
-                  onRegister={props.onRegisterMultiviewCanvas}
-                  onPreview={() => props.onSelectScene(scene.id)}
-                  onTakeDirect={() => props.onTakeSceneDirect(scene.id)}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Inline error/snapshot feedback (only when active) */}
-        {(recordingError || snapshotFeedback || streamState.error) && (
-          <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
-            {(recordingError || streamState.error) && (
-              <span className="rounded-md bg-[#dc2626]/15 px-3 py-1 text-[#fca5a5] ring-1 ring-[#dc2626]/35">
-                {recordingError || streamState.error}
+              <span className="pointer-events-none absolute left-2.5 top-2.5 inline-flex items-center gap-1.5 rounded-md bg-black/65 px-2.5 py-0.5 text-[11px] font-semibold text-[#f4f4f8] backdrop-blur-sm">
+                <span className="h-2 w-2 rounded-full bg-[#ef4444]" />
+                <span>Program</span>
               </span>
-            )}
-            {snapshotFeedback && (
-              <span className="text-[#86efac]">{snapshotFeedback}</span>
-            )}
+
+              {(isStreaming || isRecording) && (
+                <span className="pointer-events-none absolute right-2.5 top-2.5 rounded-md bg-[#dc2626] px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white">
+                  {isStreaming ? 'LIVE' : 'REC'}
+                </span>
+              )}
+            </div>
+          </div>
+        ) : (
+          /* Multicam / Multiview Mode */
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+            <div className="relative aspect-video overflow-hidden rounded-xl bg-black ring-2 ring-[#ef4444] lg:col-span-5">
+              <canvas
+                ref={canvasRef}
+                width={outputWidth}
+                height={outputHeight}
+                className="block h-full w-full object-contain"
+              />
+              <span className="pointer-events-none absolute left-2.5 top-2.5 inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2.5 py-0.5 text-[11px] font-semibold text-white">
+                <span className="h-2 w-2 rounded-full bg-[#ef4444]" />
+                <span>Program</span>
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:col-span-7">
+              {activeCollection.scenes.map((scene, idx) => {
+                const isPgm = scene.id === programScene.id;
+                const isPvw = scene.id === previewScene.id;
+                return (
+                  <button
+                    key={scene.id}
+                    type="button"
+                    onClick={() => props.onTakeSceneDirect(scene.id)}
+                    className={`relative aspect-video overflow-hidden rounded-xl bg-black transition-all ${
+                      isPgm
+                        ? 'ring-2 ring-[#ef4444]'
+                        : isPvw
+                          ? 'ring-2 ring-[#22c55e]'
+                          : 'ring-1 ring-[#27273a] hover:ring-[#7c3aed]'
+                    }`}
+                  >
+                    <LiveSceneCanvas
+                      sceneId={scene.id}
+                      onRegister={props.onRegisterMultiviewCanvas}
+                      className="block h-full w-full object-cover"
+                    />
+                    <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                      {scene.name}
+                    </span>
+                    <span className="absolute bottom-1.5 right-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                      {idx + 1}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
-        {/* --- MIDDLE STAGE: LIVE SCENE THUMBNAIL BANK (mirrors reference 2x4 switcher bank) --- */}
-        {studioMode !== 'multiview' && (
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-            {activeCollection.scenes.map((scene) => (
-              <SceneBankTile
-                key={scene.id}
-                scene={scene}
-                isProgram={scene.id === programScene.id && !showTestCard}
-                isPreview={scene.id === previewScene.id}
-                locked={deckLocked}
-                onRegister={props.onRegisterMultiviewCanvas}
-                onPreview={() => props.onSelectScene(scene.id)}
-                onTakeDirect={() => props.onTakeSceneDirect(scene.id)}
-              />
-            ))}
+        {/* Inline error / snapshot feedback */}
+        {(recordingError || snapshotFeedback || streamState.error) && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {(recordingError || streamState.error) && (
+              <p className="rounded-lg bg-[#dc2626]/15 px-3 py-1.5 text-[#fca5a5] ring-1 ring-[#dc2626]/35">
+                {recordingError || streamState.error}
+              </p>
+            )}
+            {snapshotFeedback && <p className="text-[#4ade80]">{snapshotFeedback}</p>}
+          </div>
+        )}
 
-            {/* Built-in live SMPTE Bars tile (just like "Bars" in reference screenshot) */}
+        {/* ROW 2: HORIZONTAL LIVE CAMERA / INPUT THUMBNAIL STRIP */}
+        {studioMode !== 'multiview' && (
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-5">
+            {activeCollection.scenes.slice(0, 4).map((scene, idx) => {
+              const isPvw = scene.id === previewScene.id;
+              const isPgm = scene.id === programScene.id;
+              return (
+                <button
+                  key={scene.id}
+                  type="button"
+                  onClick={() => props.onSelectScene(scene.id)}
+                  onDoubleClick={() => props.onTakeSceneDirect(scene.id)}
+                  title={`${scene.name} — Clic : Preview · Double-clic : Program`}
+                  className={`relative aspect-video overflow-hidden rounded-lg bg-black text-left transition-all ${
+                    isPvw
+                      ? 'ring-2 ring-[#22c55e]'
+                      : isPgm
+                        ? 'ring-2 ring-[#7c3aed]'
+                        : 'ring-1 ring-[#27273a] hover:ring-[#4a4a6e]'
+                  }`}
+                >
+                  <LiveSceneCanvas
+                    sceneId={scene.id}
+                    onRegister={props.onRegisterMultiviewCanvas}
+                    className="block h-full w-full object-cover"
+                  />
+                  <span className="absolute left-1.5 top-1.5 inline-flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                    <span className="max-w-[78px] truncate">{scene.name}</span>
+                  </span>
+                  <span
+                    className={`absolute bottom-1.5 right-1.5 inline-flex h-5 min-w-[20px] items-center justify-center rounded px-1 font-mono text-[10px] font-bold text-white ${
+                      isPgm ? 'bg-[#dc2626]' : 'bg-black/80'
+                    }`}
+                  >
+                    {idx + 1}
+                  </span>
+                </button>
+              );
+            })}
+
+            {/* Built-in live SMPTE Mire card */}
             <button
               type="button"
-              disabled={deckLocked}
               onClick={props.onToggleTestCard}
-              className={`relative aspect-video overflow-hidden rounded-lg transition-all disabled:opacity-45 ${
+              className={`relative aspect-video overflow-hidden rounded-lg transition-all ${
                 showTestCard
                   ? 'ring-2 ring-[#ef4444]'
-                  : 'ring-1 ring-[#232936] hover:ring-[#404b61]'
+                  : 'ring-1 ring-[#27273a] hover:ring-[#4a4a6e]'
               }`}
               title="Basculer la mire SMPTE WebGL"
             >
@@ -649,567 +600,641 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                 <div className="bg-[#bf0000]" />
                 <div className="bg-[#0000bf]" />
               </div>
-              <span className="absolute bottom-1.5 left-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
-                Mire
+              <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                Mire SMPTE
               </span>
-            </button>
-
-            {/* Quick "+ Scène" slot */}
-            <button
-              type="button"
-              disabled={deckLocked}
-              onClick={props.onCreateScene}
-              className="flex aspect-video flex-col items-center justify-center gap-1 rounded-lg bg-[#0d1016] text-[#7d889c] ring-1 ring-dashed ring-[#2a3140] transition-colors hover:bg-[#141923] hover:text-[#e8edf5] disabled:opacity-40"
-            >
-              <Plus className="h-4 w-4" />
-              <span className="text-[10px] font-medium">Nouvelle scène</span>
             </button>
           </div>
         )}
 
-        {/* --- BOTTOM STAGE: 4-MODULE TACTILE BROADCAST SWITCHER DECK --- */}
-        <section
-          aria-label="Console de régie"
-          className="grid shrink-0 grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-12"
-        >
-          {/* Module 1: Audio Quick Mute Matrix + Crimson Master Audio Bar */}
-          <div className="flex flex-col justify-between gap-2 rounded-xl bg-[#11141b] p-2.5 ring-1 ring-[#222836] xl:col-span-3">
-            <div className="grid grid-cols-3 gap-1.5">
-              {deckAudioTracks.map((track) => (
-                <button
-                  key={track.id}
-                  type="button"
-                  disabled={deckLocked}
-                  onClick={() => props.onToggleTrackMute(track.id)}
-                  className={`flex min-h-[36px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[9px] font-medium transition-colors disabled:opacity-45 ${
-                    track.settings.muted
-                      ? 'bg-[#0b0d11] text-[#687387] ring-1 ring-[#1e2430]'
-                      : track.active
-                        ? 'bg-[#1c2230] text-[#e8edf5] ring-1 ring-[#303a4f]'
-                        : 'bg-[#141820] text-[#8e98aa] ring-1 ring-[#232936]'
-                  }`}
-                >
-                  {track.settings.muted ? (
-                    <VolumeX className="h-3 w-3 text-[#f87171]" />
-                  ) : (
-                    <Volume2 className="h-3 w-3 text-[#c4b5fd]" />
-                  )}
-                  <span className="max-w-full truncate">{track.label}</span>
-                </button>
-              ))}
+        {/* ROW 3: BOTTOM 3-CARD BROADCAST DECK (Scènes | Mixeur Audio | Transitions) */}
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+          {/* Card 1: Scènes (3x2 grid with violet active highlight!) */}
+          <section className="flex flex-col gap-2.5 rounded-xl bg-[#151520] p-3 ring-1 ring-[#27273a] lg:col-span-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-[#f4f4f8]">Scènes</h2>
+              <button
+                type="button"
+                onClick={props.onCreateScene}
+                title="Créer une scène"
+                aria-label="Créer une scène"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[#b4b4cc] hover:bg-[#232336] hover:text-white"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="grid grid-cols-3 gap-2">
+              {activeCollection.scenes.slice(0, 6).map((scene, idx) => {
+                const isPgm = scene.id === programScene.id;
+                const isPvw = scene.id === previewScene.id;
+                return (
+                  <button
+                    key={scene.id}
+                    type="button"
+                    onClick={() => props.onSelectScene(scene.id)}
+                    onDoubleClick={() => props.onTakeSceneDirect(scene.id)}
+                    className={`relative flex aspect-[4/3] flex-col justify-between overflow-hidden rounded-lg bg-[#0d0d14] p-1.5 text-left transition-all ${
+                      isPgm
+                        ? 'ring-2 ring-[#8b5cf6] shadow-[0_0_12px_rgba(139,92,246,0.3)]'
+                        : isPvw
+                          ? 'ring-1 ring-[#22c55e]'
+                          : 'ring-1 ring-[#27273a] hover:ring-[#4a4a6e]'
+                    }`}
+                  >
+                    <LiveSceneCanvas
+                      sceneId={scene.id}
+                      onRegister={props.onRegisterMultiviewCanvas}
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-80"
+                    />
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/40" />
+                    <span className="relative z-10 inline-flex h-4 w-4 items-center justify-center rounded bg-black/75 font-mono text-[9px] font-bold text-white">
+                      {idx + 1}
+                    </span>
+                    <span className="relative z-10 truncate text-[10px] font-semibold text-white">
+                      {scene.name}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Card 2: Mixeur Audio (real segmented LED meters + violet sliders + dB!) */}
+          <section className="flex flex-col gap-2.5 rounded-xl bg-[#151520] p-3 ring-1 ring-[#27273a] lg:col-span-4">
+            <div className="flex items-center justify-between">
               <button
                 type="button"
                 onClick={props.onOpenMixerTab}
-                title="Ouvrir le mixeur complet (8 filtres DSP)"
-                aria-label="Ouvrir le mixeur audio"
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#1c212b] text-[#b4bed0] ring-1 ring-[#2c3445] hover:text-white"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#f4f4f8] hover:text-[#a78bfa]"
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <Headphones className="h-3.5 w-3.5 text-[#a78bfa]" />
+                <span>Mixeur Audio</span>
               </button>
-
               <button
                 type="button"
-                onClick={props.onToggleMicMute}
-                className={`relative flex h-9 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-full text-[11px] font-semibold transition-colors ${
-                  audioMuted
-                    ? 'bg-[#2a1518] text-[#fca5a5] ring-1 ring-[#dc2626]/50'
-                    : 'bg-[#e14b4b] text-white hover:bg-[#dc2626]'
-                }`}
+                onClick={props.onOpenMixerTab}
+                title="Ouvrir la console complète (8 filtres DSP)"
+                aria-label="Ouvrir le mixeur audio complet"
+                className="text-[10px] font-medium text-[#a78bfa] hover:underline"
               >
-                {audioMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
-                <span>{audioMuted ? 'Master coupé' : 'Master Audio'}</span>
-                {/* Live embedded VU bar */}
-                {!audioMuted && audioActive && (
-                  <span
-                    className="pointer-events-none absolute bottom-0 left-0 h-1 bg-white/70 transition-all duration-75"
-                    style={{ width: `${Math.round(audioMetrics.levelNormalized * 100)}%` }}
+                DSP →
+              </button>
+            </div>
+
+            <div className="flex flex-1 flex-col justify-center gap-2.5">
+              {visibleMixerTracks.map((track) => (
+                <div key={track.id} className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => props.onToggleTrackMute(track.id)}
+                      aria-label={track.settings.muted ? `Réactiver ${track.label}` : `Couper ${track.label}`}
+                      className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-medium ${
+                        track.settings.muted ? 'text-[#f87171]' : 'text-[#e8e8f2]'
+                      }`}
+                    >
+                      {track.settings.muted ? (
+                        <VolumeX className="h-3.5 w-3.5" />
+                      ) : track.kind === 'mic' ? (
+                        <Mic className="h-3.5 w-3.5 text-[#c4b5fd]" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5 text-[#c4b5fd]" />
+                      )}
+                      <span className="max-w-[66px] truncate">{track.label}</span>
+                    </button>
+
+                    <div className="min-w-0 flex-1">
+                      <LedVuBar
+                        metrics={track.metrics}
+                        muted={track.settings.muted}
+                        active={track.active}
+                        segments={14}
+                      />
+                    </div>
+
+                    <span className="w-[46px] shrink-0 text-right font-mono text-[10px] tabular-nums text-[#c7c7dd]">
+                      {linearToDbLabel(track.settings.volume, track.settings.muted)}
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={props.onOpenMixerTab}
+                      aria-label={`Filtres de ${track.label}`}
+                      className="text-[#8e8ea8] hover:text-white"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <input
+                    type="range"
+                    min={0}
+                    max={200}
+                    value={Math.round(track.settings.volume * 100)}
+                    onChange={(e) =>
+                      props.onChangeTrackVolume(track.id, Number(e.target.value) / 100)
+                    }
+                    className="studio-slider w-full"
                   />
-                )}
-              </button>
+                </div>
+              ))}
             </div>
-          </div>
+          </section>
 
-          {/* Module 2: Outputs (Enregistrer / Diffuser / Sorties) */}
-          <div className="flex flex-col justify-between gap-1.5 rounded-xl bg-[#11141b] p-2.5 ring-1 ring-[#222836] xl:col-span-2">
-            <button
-              type="button"
-              onClick={props.onToggleRecord}
-              className={`inline-flex min-h-[34px] w-full items-center justify-center gap-2 rounded-lg px-2 text-xs font-semibold transition-colors ${
-                isRecording
-                  ? 'bg-[#dc2626] text-white hover:bg-[#b91c1c]'
-                  : 'bg-[#1a1f29] text-[#e8edf5] ring-1 ring-[#2b3344] hover:bg-[#232a38]'
-              }`}
-            >
-              {isRecording ? (
-                <>
-                  <Square className="h-3 w-3 fill-current" />
-                  <span className="font-mono tabular-nums">{formatDuration(recordingSeconds)}</span>
-                </>
-              ) : (
-                <>
-                  <Circle className="h-3 w-3 text-[#ef4444]" />
-                  <span>Enregistrer</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={props.onOpenStreamTab}
-              className={`inline-flex min-h-[34px] w-full items-center justify-center gap-2 rounded-lg px-2 text-xs font-semibold transition-colors ${
-                isStreaming
-                  ? 'bg-[#d97706] text-[#0a0c10] hover:bg-[#f59e0b]'
-                  : 'bg-[#1a1f29] text-[#e8edf5] ring-1 ring-[#2b3344] hover:bg-[#232a38]'
-              }`}
-            >
-              <Radio className="h-3.5 w-3.5" />
-              <span>{isStreaming ? 'En direct' : 'Diffuser'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                props.onSetInspectorTab('base');
-                props.onSetInspectorOpen(true);
-              }}
-              className="inline-flex min-h-[32px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#161a23] px-2 text-[11px] font-medium text-[#9aa5b8] ring-1 ring-[#252b38] hover:text-white"
-            >
-              <span>Sorties · {activeCodec?.shortLabel ?? 'Codec'}</span>
-            </button>
-          </div>
-
-          {/* Module 3: Cut / Transition Pads + Vertical Broadcast T-Bar */}
-          <div className="flex items-stretch gap-2 rounded-xl bg-[#11141b] p-2.5 ring-1 ring-[#222836] xl:col-span-4">
-            <div className="grid flex-1 grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                disabled={deckLocked || !canTransition}
-                onClick={props.onTriggerCut}
-                className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#1c212b] text-xs font-semibold text-[#e8edf5] ring-1 ring-[#2d3647] transition-colors hover:bg-[#272f3f] disabled:opacity-40"
-              >
-                <Scissors className="h-4 w-4 text-[#9aa5b8]" />
-                <span>Cut</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={deckLocked || !canTransition}
-                onClick={props.onTriggerTransition}
-                className="flex flex-col items-center justify-center gap-0.5 rounded-xl bg-[#1f293b] px-2 text-center text-xs font-semibold text-white ring-1 ring-[#3b82f6]/45 transition-colors hover:bg-[#26354d] disabled:opacity-40"
-              >
-                <span className="truncate">{transitionInfo.label}</span>
-                {transitionConfig.type !== 'cut' && (
-                  <span className="font-mono text-[10px] font-normal text-[#93c5fd]">
-                    {transitionConfig.durationMs} ms
-                  </span>
-                )}
-              </button>
-            </div>
-
-            <VerticalTBar
-              value={tBarValue}
-              disabled={deckLocked || !canTransition || !transitionInfo.supportsTBar}
-              onChange={props.onChangeTBar}
-            />
-
-            <div className="flex flex-col gap-1.5">
+          {/* Card 3: Transitions (3x2 violet grid + Durée - / + stepper!) */}
+          <section className="flex flex-col justify-between gap-2.5 rounded-xl bg-[#151520] p-3 ring-1 ring-[#27273a] lg:col-span-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-[#f4f4f8]">Transitions</h2>
               <button
                 type="button"
                 onClick={() => {
                   props.onSetInspectorTab('regie');
                   props.onSetInspectorOpen(true);
                 }}
-                title="Réglages des 7 transitions"
-                className="inline-flex h-1/2 items-center justify-center rounded-lg bg-[#161a23] px-2.5 text-[10px] font-medium text-[#b4bed0] ring-1 ring-[#252b38] hover:text-white"
+                className="text-[10px] font-medium text-[#a78bfa] hover:underline"
               >
-                Régie
-              </button>
-              <button
-                type="button"
-                onClick={props.onCaptureSnapshot}
-                title="Capture photo PNG"
-                className="inline-flex h-1/2 items-center justify-center gap-1 rounded-lg bg-[#161a23] px-2.5 text-[10px] font-medium text-[#b4bed0] ring-1 ring-[#252b38] hover:text-white"
-              >
-                <Camera className="h-3.5 w-3.5" />
-                <span>PNG</span>
+                Avancé →
               </button>
             </div>
-          </div>
 
-          {/* Module 4: Collection Bank Switcher & Mode / Tools */}
-          <div className="flex flex-col justify-between gap-1.5 rounded-xl bg-[#11141b] p-2.5 ring-1 ring-[#222836] xl:col-span-3">
-            {/* < Collection > bank bar mirroring "< Bank A >" in reference */}
-            <div className="flex items-center justify-between gap-1 rounded-lg bg-[#0b0d11] px-1 py-1 ring-1 ring-[#252b38]">
-              <button
-                type="button"
-                disabled={collections.length <= 1}
-                onClick={() => cycleCollection(-1)}
-                aria-label="Collection précédente"
-                className="inline-flex h-7 w-7 items-center justify-center rounded text-[#8e98aa] hover:bg-[#1c212b] hover:text-white disabled:opacity-30"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </button>
-              <span className="min-w-0 truncate text-[11px] font-semibold text-[#e8edf5]">
-                {activeCollection.name}
+            <div className="grid grid-cols-3 gap-2">
+              {QUICK_TRANSITIONS.map((tr) => {
+                const active = transitionConfig.type === tr.type;
+                return (
+                  <button
+                    key={tr.type}
+                    type="button"
+                    onClick={() => props.onUpdateTransitionConfig({ type: tr.type })}
+                    className={`min-h-[38px] rounded-lg text-xs font-medium transition-colors ${
+                      active
+                        ? 'bg-[#7c3aed] text-white shadow-[0_0_12px_rgba(124,58,237,0.35)]'
+                        : 'bg-[#202030] text-[#c7c7dd] hover:bg-[#2a2a40] hover:text-white'
+                    }`}
+                  >
+                    {tr.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-xs text-[#b4b4cc]">
+                Durée :{' '}
+                <span className="font-mono font-semibold tabular-nums text-white">
+                  {(transitionConfig.durationMs / 1000).toFixed(1)} s
+                </span>
               </span>
-              <button
-                type="button"
-                disabled={collections.length <= 1}
-                onClick={() => cycleCollection(1)}
-                aria-label="Collection suivante"
-                className="inline-flex h-7 w-7 items-center justify-center rounded text-[#8e98aa] hover:bg-[#1c212b] hover:text-white disabled:opacity-30"
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            {/* Mode switcher pills */}
-            <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#0b0d11] p-0.5 ring-1 ring-[#252b38]">
-              {(
-                [
-                  { id: 'studio', label: 'PGM/PVW' },
-                  { id: 'simple', label: 'Simple' },
-                  { id: 'multiview', label: 'Multi' },
-                ] as const
-              ).map((m) => (
+              <div className="flex items-center gap-1.5">
                 <button
-                  key={m.id}
                   type="button"
-                  onClick={() => props.onSelectStudioMode(m.id)}
-                  className={`min-h-[28px] rounded-md text-[10px] font-semibold transition-colors ${
-                    studioMode === m.id
-                      ? 'bg-[#263042] text-white'
-                      : 'text-[#8e98aa] hover:text-[#e8edf5]'
-                  }`}
+                  onClick={() => stepDuration(-100)}
+                  aria-label="Réduire la durée"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#232336] text-[#f4f4f8] hover:bg-[#32324d]"
                 >
-                  {m.label}
+                  <Minus className="h-3.5 w-3.5" />
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => stepDuration(100)}
+                  aria-label="Augmenter la durée"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#232336] text-[#f4f4f8] hover:bg-[#32324d]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
-
-            {/* Quick actions */}
-            <div className="grid grid-cols-3 gap-1.5">
-              <button
-                type="button"
-                onClick={props.onOpenAddSource}
-                className="inline-flex min-h-[30px] items-center justify-center gap-1 rounded-lg bg-[#3b82f6] text-[10px] font-semibold text-white hover:bg-[#2563eb]"
-              >
-                <Plus className="h-3 w-3" />
-                <span>Source</span>
-              </button>
-              <button
-                type="button"
-                onClick={props.onToggleGuides}
-                aria-pressed={showGuides}
-                className={`inline-flex min-h-[30px] items-center justify-center gap-1 rounded-lg text-[10px] font-medium ring-1 ${
-                  showGuides
-                    ? 'bg-[#3b82f6]/18 text-[#93c5fd] ring-[#3b82f6]/45'
-                    : 'bg-[#161a23] text-[#b4bed0] ring-[#252b38]'
-                }`}
-              >
-                <Grid3x3 className="h-3 w-3" />
-                <span>Repères</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  props.onSetInspectorTab('sources');
-                  props.onSetInspectorOpen(!inspectorOpen);
-                }}
-                className="inline-flex min-h-[30px] items-center justify-center rounded-lg bg-[#161a23] text-[10px] font-medium text-[#e8edf5] ring-1 ring-[#252b38] hover:bg-[#1e2430]"
-              >
-                Calques
-              </button>
-            </div>
-          </div>
-        </section>
+          </section>
+        </div>
       </div>
 
-      {/* --- COLLAPSIBLE RIGHT BROADCAST INSPECTOR DRAWER --- */}
-      {inspectorOpen && (
-        <aside className="fixed inset-y-0 right-0 z-40 flex w-full max-w-[390px] flex-col border-l border-[#252b38] bg-[#12151c] shadow-2xl lg:static lg:z-auto lg:w-[376px] lg:max-w-none lg:shadow-none">
-          <div className="flex items-center justify-between gap-2 border-b border-[#252b38] p-2">
-            <div className="grid flex-1 grid-cols-4 gap-1">
-              {(
-                [
-                  { id: 'scenes', label: 'Scènes' },
-                  { id: 'sources', label: 'Sources' },
-                  { id: 'regie', label: 'Régie' },
-                  { id: 'base', label: 'Base' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => props.onSetInspectorTab(tab.id)}
-                  className={`min-h-[36px] rounded-md px-1 text-xs font-medium whitespace-nowrap transition-colors ${
-                    inspectorTab === tab.id
-                      ? 'bg-[#1f2633] text-white'
-                      : 'text-[#8e98aa] hover:text-[#e8edf5]'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
+      {/* --- FIXED RIGHT PANEL: SOURCES & SORTIE (mirrors mockup!) --- */}
+      <aside className="flex w-full shrink-0 flex-col justify-between gap-3 border-t border-[#202032] bg-[#11111a] p-2.5 pb-20 lg:w-[258px] lg:border-l lg:border-t-0 lg:pb-2.5 xl:w-[276px]">
+        {/* Sources Card */}
+        <section className="flex min-h-0 flex-1 flex-col gap-2 rounded-xl bg-[#151520] p-3 ring-1 ring-[#27273a]">
+          <div className="flex items-center justify-between gap-2 border-b border-[#242438] pb-2">
+            <h2 className="truncate text-xs font-semibold text-[#f4f4f8]">
+              Sources{' '}
+              <span className="font-normal text-[#9ca3b8]">({editableScene.name})</span>
+            </h2>
             <button
               type="button"
-              onClick={() => props.onSetInspectorOpen(false)}
-              aria-label="Fermer l’inspecteur"
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#8e98aa] hover:bg-[#1f2633] hover:text-white"
+              onClick={props.onOpenAddSource}
+              title="Ajouter une source"
+              aria-label="Ajouter une source"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#b4b4cc] hover:bg-[#232336] hover:text-white"
             >
-              <X className="h-4 w-4" />
+              <Plus className="h-4 w-4" />
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 pb-20 lg:max-h-[calc(100vh-52px)] lg:pb-4">
-            {/* TAB 1: SCENES & COLLECTIONS */}
-            {inspectorTab === 'scenes' && (
-              <div className="space-y-6">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#e8edf5]">
-                      <FolderOpen className="h-3.5 w-3.5 text-[#8e98aa]" />
-                      <span>Collection de scènes</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => props.onCreateCollection(`Collection ${collections.length + 1}`)}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-[#93c5fd] hover:underline"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Nouvelle</span>
-                    </button>
-                  </div>
-
-                  {editingCollection ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (collectionDraft.trim()) {
-                          props.onRenameCollection(activeCollection.id, collectionDraft.trim());
-                        }
-                        setEditingCollection(false);
-                      }}
-                      className="flex gap-2"
-                    >
-                      <input
-                        autoFocus
-                        type="text"
-                        value={collectionDraft}
-                        onChange={(e) => setCollectionDraft(e.target.value)}
-                        className="h-9 flex-1 rounded-lg bg-[#0b0d11] px-3 text-xs text-[#e8edf5] ring-1 ring-[#3b82f6]"
-                      />
-                      <button
-                        type="submit"
-                        className="h-9 rounded-lg bg-[#3b82f6] px-3 text-xs font-semibold text-white"
-                      >
-                        OK
-                      </button>
-                    </form>
-                  ) : (
-                    <select
-                      value={activeCollection.id}
-                      onChange={(e) => props.onSelectCollection(e.target.value)}
-                      aria-label="Sélectionner une collection de scènes"
-                      className="h-10 w-full rounded-lg bg-[#0b0d11] px-3 text-xs text-[#e8edf5] ring-1 ring-[#252b38]"
-                    >
-                      {collections.map((col) => (
-                        <option key={col.id} value={col.id}>
-                          {col.name} ({col.scenes.length} scènes)
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  <div className="flex gap-2">
+          <div className="flex-1 space-y-1 overflow-y-auto pr-0.5 lg:max-h-[380px]">
+            {sourcesTopToBottom.length === 0 ? (
+              <p className="py-6 text-center text-[11px] text-[#8e8ea8]">Aucune source</p>
+            ) : (
+              sourcesTopToBottom.map((src) => {
+                const Icon = SOURCE_ICON_MAP[src.type] ?? Layers;
+                const isSelected = src.id === selectedSourceId;
+                return (
+                  <div
+                    key={src.id}
+                    className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-2 transition-colors ${
+                      isSelected ? 'bg-[#7c3aed]/20 ring-1 ring-[#7c3aed]/50' : 'hover:bg-[#1e1e2e]'
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={() => {
-                        setCollectionDraft(activeCollection.name);
-                        setEditingCollection(true);
+                        props.onSelectSource(src.id);
+                        props.onSetInspectorTab('sources');
+                        props.onSetInspectorOpen(true);
                       }}
-                      className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1 rounded-lg bg-[#151921] text-[11px] font-medium text-[#e8edf5] ring-1 ring-[#252b38]"
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
-                      <Pencil className="h-3 w-3" />
-                      <span>Renommer</span>
+                      <Icon className="h-3.5 w-3.5 shrink-0 text-[#c4b5fd]" />
+                      <span
+                        className={`truncate text-xs font-medium ${
+                          src.visible ? 'text-[#f4f4f8]' : 'text-[#6e6e88] line-through'
+                        }`}
+                      >
+                        {src.name}
+                      </span>
                     </button>
+
                     <button
                       type="button"
-                      onClick={() => props.onDuplicateCollection(activeCollection.id)}
-                      className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1 rounded-lg bg-[#151921] text-[11px] font-medium text-[#e8edf5] ring-1 ring-[#252b38]"
+                      onClick={() => props.onUpdateSource(src.id, { visible: !src.visible })}
+                      aria-label={src.visible ? 'Masquer' : 'Afficher'}
+                      className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded ${
+                        src.visible ? 'text-[#e8e8f2] hover:bg-[#2a2a40]' : 'text-[#6e6e88]'
+                      }`}
                     >
-                      <Copy className="h-3 w-3" />
-                      <span>Dupliquer</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={collections.length <= 1}
-                      onClick={() => props.onDeleteCollection(activeCollection.id)}
-                      aria-label="Supprimer la collection"
-                      className="inline-flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg bg-[#151921] text-[#9aa5b8] ring-1 ring-[#252b38] hover:text-[#fca5a5] disabled:opacity-35"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      {src.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                     </button>
                   </div>
-                </div>
+                );
+              })
+            )}
+          </div>
+        </section>
 
-                <div className="space-y-3 border-t border-[#252b38] pt-5">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-semibold text-[#e8edf5]">
-                      Scènes ({activeCollection.scenes.length})
+        {/* Sortie Card (honest live statuses + REC / Violet LIVE / Capture!) */}
+        <section className="flex flex-col gap-3 rounded-xl bg-[#151520] p-3 ring-1 ring-[#27273a]">
+          <div className="flex items-center gap-1.5 border-b border-[#242438] pb-2">
+            <Radio className="h-3.5 w-3.5 text-[#a78bfa]" />
+            <h2 className="text-xs font-semibold text-[#f4f4f8]">Sortie</h2>
+          </div>
+
+          <div className="space-y-2 text-xs">
+            <button
+              type="button"
+              onClick={props.onOpenStreamTab}
+              className="flex w-full items-center justify-between gap-2 rounded-lg bg-[#1c1c2a] px-2.5 py-2 hover:bg-[#242438]"
+            >
+              <span className="font-medium text-[#f4f4f8]">YouTube</span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  youtubeConnected
+                    ? 'bg-[#22c55e]/15 text-[#4ade80]'
+                    : 'bg-[#2a2a3e] text-[#9ca3b8]'
+                }`}
+              >
+                {youtubeConnected && <span className="h-1.5 w-1.5 rounded-full bg-[#22c55e]" />}
+                <span>{youtubeConnected ? 'Connecté' : 'Non connecté'}</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={props.onOpenStreamTab}
+              className="flex w-full items-center justify-between gap-2 rounded-lg bg-[#1c1c2a] px-2.5 py-2 hover:bg-[#242438]"
+            >
+              <span className="font-medium text-[#f4f4f8]">RTMP / Twitch</span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  rtmpConnected
+                    ? 'bg-[#22c55e]/15 text-[#4ade80]'
+                    : 'bg-[#2a2a3e] text-[#9ca3b8]'
+                }`}
+              >
+                {rtmpConnected && <span className="h-1.5 w-1.5 rounded-full bg-[#22c55e]" />}
+                <span>{rtmpConnected ? 'Connecté' : isConnecting ? 'Connexion…' : 'Non connecté'}</span>
+              </span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={props.onToggleRecord}
+              className={`flex min-h-[60px] flex-col items-center justify-center gap-1.5 rounded-xl text-[11px] font-semibold transition-colors ${
+                isRecording
+                  ? 'bg-[#dc2626] text-white'
+                  : 'bg-[#1f1f2e] text-[#f4f4f8] ring-1 ring-[#303048] hover:bg-[#2a2a3e]'
+              }`}
+            >
+              {isRecording ? (
+                <Square className="h-4 w-4 fill-current" />
+              ) : (
+                <span className="flex h-4 w-4 items-center justify-center rounded-full border-2 border-[#ef4444]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#ef4444]" />
+                </span>
+              )}
+              <span>{isRecording ? formatDuration(recordingSeconds) : 'REC'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={props.onOpenStreamTab}
+              className={`flex min-h-[60px] flex-col items-center justify-center gap-1.5 rounded-xl text-[11px] font-semibold text-white transition-colors ${
+                isStreaming
+                  ? 'bg-[#dc2626] shadow-[0_0_16px_rgba(220,38,38,0.45)]'
+                  : 'bg-[#7c3aed] shadow-[0_0_16px_rgba(124,58,237,0.35)] hover:bg-[#6d28d9]'
+              }`}
+            >
+              <Radio className="h-5 w-5" />
+              <span>LIVE</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={props.onCaptureSnapshot}
+              className="flex min-h-[60px] flex-col items-center justify-center gap-1.5 rounded-xl bg-[#1f1f2e] text-[11px] font-semibold text-[#f4f4f8] ring-1 ring-[#303048] transition-colors hover:bg-[#2a2a3e]"
+            >
+              <Camera className="h-5 w-5" />
+              <span>Capture</span>
+            </button>
+          </div>
+        </section>
+      </aside>
+
+      {/* --- SLIDE-OVER DETAILED INSPECTOR DRAWER (Scènes, Sources + 13 Filtres, Régie, Base) --- */}
+      {inspectorOpen && (
+        <div
+          className="fixed inset-0 z-40 flex justify-end bg-black/55 backdrop-blur-[2px]"
+          onClick={() => props.onSetInspectorOpen(false)}
+        >
+          <aside
+            className="flex h-full w-full max-w-[400px] flex-col border-l border-[#27273a] bg-[#13131d] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[#27273a] p-2">
+              <div className="grid flex-1 grid-cols-4 gap-1">
+                {(
+                  [
+                    { id: 'scenes', label: 'Scènes' },
+                    { id: 'sources', label: 'Sources' },
+                    { id: 'regie', label: 'Régie' },
+                    { id: 'base', label: 'Base' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => props.onSetInspectorTab(tab.id)}
+                    className={`min-h-[36px] rounded-lg px-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                      inspectorTab === tab.id
+                        ? 'bg-[#7c3aed] text-white'
+                        : 'text-[#9ca3b8] hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => props.onSetInspectorOpen(false)}
+                aria-label="Fermer l’inspecteur"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#9ca3b8] hover:bg-[#232336] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 pb-20">
+              {inspectorTab === 'scenes' && (
+                <div className="space-y-6">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#f4f4f8]">
+                        <FolderOpen className="h-3.5 w-3.5 text-[#a78bfa]" />
+                        <span>Collection de scènes</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => props.onCreateCollection(`Collection ${collections.length + 1}`)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#a78bfa] hover:underline"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Nouvelle</span>
+                      </button>
+                    </div>
+
+                    {editingCollection ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (collectionDraft.trim()) {
+                            props.onRenameCollection(activeCollection.id, collectionDraft.trim());
+                          }
+                          setEditingCollection(false);
+                        }}
+                        className="flex gap-2"
+                      >
+                        <input
+                          autoFocus
+                          type="text"
+                          value={collectionDraft}
+                          onChange={(e) => setCollectionDraft(e.target.value)}
+                          className="h-9 flex-1 rounded-lg bg-[#0c0c12] px-3 text-xs text-white ring-1 ring-[#7c3aed]"
+                        />
+                        <button
+                          type="submit"
+                          className="h-9 rounded-lg bg-[#7c3aed] px-3 text-xs font-semibold text-white"
+                        >
+                          OK
+                        </button>
+                      </form>
+                    ) : (
+                      <select
+                        value={activeCollection.id}
+                        onChange={(e) => props.onSelectCollection(e.target.value)}
+                        className="h-10 w-full rounded-lg bg-[#0c0c12] px-3 text-xs text-[#f4f4f8] ring-1 ring-[#27273a]"
+                      >
+                        {collections.map((col) => (
+                          <option key={col.id} value={col.id}>
+                            {col.name} ({col.scenes.length} scènes)
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCollectionDraft(activeCollection.name);
+                          setEditingCollection(true);
+                        }}
+                        className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1 rounded-lg bg-[#1d1d2d] text-[11px] font-medium text-[#f4f4f8] ring-1 ring-[#2e2e44]"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        <span>Renommer</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => props.onDuplicateCollection(activeCollection.id)}
+                        className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1 rounded-lg bg-[#1d1d2d] text-[11px] font-medium text-[#f4f4f8] ring-1 ring-[#2e2e44]"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>Dupliquer</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={collections.length <= 1}
+                        onClick={() => props.onDeleteCollection(activeCollection.id)}
+                        className="inline-flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg bg-[#1d1d2d] text-[#9ca3b8] ring-1 ring-[#2e2e44] hover:text-[#fca5a5] disabled:opacity-35"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-3 border-t border-[#27273a] pt-5">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-xs font-semibold text-[#f4f4f8]">
+                        Scènes ({activeCollection.scenes.length})
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={props.onCreateScene}
+                        className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-[#7c3aed] px-2.5 text-xs font-semibold text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Créer</span>
+                      </button>
+                    </div>
+
+                    <div className="divide-y divide-[#27273a] overflow-hidden rounded-lg bg-[#0e0e16] ring-1 ring-[#27273a]">
+                      {activeCollection.scenes.map((scene, index) => {
+                        const isProgram = scene.id === programScene.id;
+                        const isPreview = scene.id === previewScene.id;
+                        const isEditing = editingSceneId === scene.id;
+
+                        return (
+                          <div
+                            key={scene.id}
+                            className={`flex items-center justify-between gap-2 px-3 py-2.5 ${
+                              isProgram ? 'bg-[#7c3aed]/15' : isPreview ? 'bg-[#22c55e]/12' : ''
+                            }`}
+                          >
+                            {isEditing ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  commitRenameScene();
+                                }}
+                                className="flex flex-1 gap-1.5"
+                              >
+                                <input
+                                  autoFocus
+                                  type="text"
+                                  value={editingSceneName}
+                                  onChange={(e) => setEditingSceneName(e.target.value)}
+                                  onBlur={commitRenameScene}
+                                  className="h-8 flex-1 rounded bg-[#0c0c12] px-2 text-xs text-white ring-1 ring-[#7c3aed]"
+                                />
+                              </form>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => props.onSelectScene(scene.id)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <span className="block truncate text-xs font-medium text-[#f4f4f8]">
+                                  {scene.name}
+                                </span>
+                                <span className="text-[11px] text-[#8e8ea8]">
+                                  {scene.sources.length} source{scene.sources.length > 1 ? 's' : ''}
+                                  {isProgram ? ' · PGM' : ''}
+                                  {isPreview && studioMode !== 'simple' ? ' · PVW' : ''}
+                                </span>
+                              </button>
+                            )}
+
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              <button
+                                type="button"
+                                disabled={index === 0}
+                                onClick={() => props.onMoveScene(scene.id, -1)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:bg-[#27273a] disabled:opacity-30"
+                              >
+                                <ArrowUp className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={index === activeCollection.scenes.length - 1}
+                                onClick={() => props.onMoveScene(scene.id, 1)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:bg-[#27273a] disabled:opacity-30"
+                              >
+                                <ArrowDown className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => beginRenameScene(scene)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:bg-[#27273a]"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => props.onDuplicateScene(scene.id)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:bg-[#27273a]"
+                              >
+                                <Copy className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={activeCollection.scenes.length <= 1}
+                                onClick={() => props.onDeleteScene(scene.id)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:text-[#fca5a5] disabled:opacity-30"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {inspectorTab === 'sources' && (
+                <div className="space-y-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="truncate text-xs font-semibold text-[#f4f4f8]">
+                      {studioMode === 'studio' ? 'Preview' : 'Program'} — {editableScene.name}
                     </h2>
                     <button
                       type="button"
-                      onClick={props.onCreateScene}
-                      className="inline-flex min-h-[32px] items-center gap-1 rounded-md bg-[#3b82f6] px-2.5 text-xs font-semibold text-white hover:bg-[#2563eb]"
+                      onClick={props.onOpenAddSource}
+                      className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg bg-[#7c3aed] px-2.5 text-xs font-semibold text-white"
                     >
                       <Plus className="h-3.5 w-3.5" />
-                      <span>Créer</span>
+                      <span>Ajouter</span>
                     </button>
                   </div>
 
-                  <div className="divide-y divide-[#252b38] overflow-hidden rounded-lg bg-[#0e1014] ring-1 ring-[#252b38]">
-                    {activeCollection.scenes.map((scene, index) => {
-                      const isProgram = scene.id === programScene.id;
-                      const isPreview = scene.id === previewScene.id;
-                      const isEditing = editingSceneId === scene.id;
-
-                      return (
-                        <div
-                          key={scene.id}
-                          className={`flex items-center justify-between gap-2 px-3 py-2.5 transition-colors ${
-                            isProgram
-                              ? 'bg-[#dc2626]/12'
-                              : isPreview
-                                ? 'bg-[#16a34a]/12'
-                                : 'hover:bg-[#151921]'
-                          }`}
-                        >
-                          {isEditing ? (
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                commitRenameScene();
-                              }}
-                              className="flex flex-1 gap-1.5"
-                            >
-                              <input
-                                autoFocus
-                                type="text"
-                                value={editingSceneName}
-                                onChange={(e) => setEditingSceneName(e.target.value)}
-                                onBlur={commitRenameScene}
-                                className="h-8 flex-1 rounded bg-[#0b0d11] px-2 text-xs text-white ring-1 ring-[#3b82f6]"
-                              />
-                            </form>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => props.onSelectScene(scene.id)}
-                              className="min-w-0 flex-1 text-left"
-                            >
-                              <span className="block truncate text-xs font-medium text-[#e8edf5]">
-                                {scene.name}
-                              </span>
-                              <span className="text-[11px] text-[#7b869a] tabular-nums">
-                                {scene.sources.length} source{scene.sources.length > 1 ? 's' : ''}
-                                {isProgram ? ' · PGM' : ''}
-                                {isPreview && studioMode !== 'simple' ? ' · PVW' : ''}
-                              </span>
-                            </button>
-                          )}
-
-                          <div className="flex shrink-0 items-center gap-0.5">
-                            <button
-                              type="button"
-                              disabled={index === 0}
-                              onClick={() => props.onMoveScene(scene.id, -1)}
-                              aria-label="Monter la scène"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded text-[#8e98aa] hover:bg-[#252b38] hover:text-white disabled:opacity-30"
-                            >
-                              <ArrowUp className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={index === activeCollection.scenes.length - 1}
-                              onClick={() => props.onMoveScene(scene.id, 1)}
-                              aria-label="Descendre la scène"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded text-[#8e98aa] hover:bg-[#252b38] hover:text-white disabled:opacity-30"
-                            >
-                              <ArrowDown className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => beginRenameScene(scene)}
-                              aria-label="Renommer la scène"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded text-[#8e98aa] hover:bg-[#252b38] hover:text-white"
-                            >
-                              <Pencil className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => props.onDuplicateScene(scene.id)}
-                              aria-label="Dupliquer la scène"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded text-[#8e98aa] hover:bg-[#252b38] hover:text-white"
-                            >
-                              <Copy className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={activeCollection.scenes.length <= 1}
-                              onClick={() => props.onDeleteScene(scene.id)}
-                              aria-label="Supprimer la scène"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded text-[#8e98aa] hover:bg-[#dc2626]/20 hover:text-[#fca5a5] disabled:opacity-30"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* TAB 2: SOURCES + 13 GPU VIDEO FILTERS */}
-            {inspectorTab === 'sources' && (
-              <div className="space-y-5">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="truncate text-xs font-semibold text-[#e8edf5]">
-                    {studioMode === 'studio' ? 'Aperçu' : 'Programme'} — {editableScene.name}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={props.onOpenAddSource}
-                    className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md bg-[#3b82f6] px-2.5 text-xs font-semibold text-white hover:bg-[#2563eb]"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Ajouter</span>
-                  </button>
-                </div>
-
-                {sourcesTopToBottom.length === 0 ? (
-                  <p className="rounded-lg bg-[#0e1014] p-4 text-center text-xs text-[#8e98aa] ring-1 ring-[#252b38]">
-                    Aucune source dans cette scène.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-[#252b38] overflow-hidden rounded-lg bg-[#0e1014] ring-1 ring-[#252b38]">
+                  <div className="divide-y divide-[#27273a] overflow-hidden rounded-lg bg-[#0e0e16] ring-1 ring-[#27273a]">
                     {sourcesTopToBottom.map((src, visualIndex) => {
                       const isSelected = src.id === selectedSourceId;
-                      const parentGroup = src.parentGroupId
-                        ? editableScene.sources.find((g) => g.id === src.parentGroupId)
-                        : null;
-
                       return (
                         <div
                           key={src.id}
-                          className={`flex items-center gap-1 px-2.5 py-2 transition-colors ${
-                            isSelected ? 'bg-[#1c2331]' : 'hover:bg-[#151921]'
+                          className={`flex items-center gap-1 px-2.5 py-2 ${
+                            isSelected ? 'bg-[#7c3aed]/20' : 'hover:bg-[#1a1a28]'
                           }`}
                         >
                           <button
@@ -1219,34 +1244,28 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                           >
                             <span
                               className={`block truncate text-xs font-medium ${
-                                src.visible ? 'text-[#e8edf5]' : 'text-[#687387] line-through'
+                                src.visible ? 'text-[#f4f4f8]' : 'text-[#6e6e88] line-through'
                               }`}
                             >
-                              {parentGroup ? `↳ ${src.name}` : src.name}
+                              {src.name}
                             </span>
-                            <span className="block truncate text-[10px] text-[#7b869a]">
+                            <span className="block truncate text-[10px] text-[#8e8ea8]">
                               {getSourceTypeLabel(src.type)}
-                              {parentGroup ? ` · ${parentGroup.name}` : ''}
-                              {src.runtimeError ? ' · Erreur' : ''}
                             </span>
                           </button>
 
                           <button
                             type="button"
                             onClick={() => props.onUpdateSource(src.id, { visible: !src.visible })}
-                            aria-label={src.visible ? 'Masquer' : 'Afficher'}
-                            className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded ${
-                              src.visible ? 'text-[#b4bed0] hover:bg-[#252b38]' : 'text-[#687387]'
-                            }`}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded text-[#b4b4cc] hover:bg-[#27273a]"
                           >
                             {src.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                           </button>
                           <button
                             type="button"
                             onClick={() => props.onUpdateSource(src.id, { locked: !src.locked })}
-                            aria-label={src.locked ? 'Déverrouiller' : 'Verrouiller'}
-                            className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded ${
-                              src.locked ? 'text-[#eab308]' : 'text-[#687387] hover:bg-[#252b38]'
+                            className={`inline-flex h-7 w-7 items-center justify-center rounded ${
+                              src.locked ? 'text-[#eab308]' : 'text-[#6e6e88] hover:bg-[#27273a]'
                             }`}
                           >
                             {src.locked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
@@ -1255,8 +1274,7 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                             type="button"
                             disabled={visualIndex === 0}
                             onClick={() => props.onMoveSourceOrder(src.id, 1)}
-                            aria-label="Monter la couche"
-                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-[#8e98aa] hover:bg-[#252b38] disabled:opacity-25"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:bg-[#27273a] disabled:opacity-25"
                           >
                             <ArrowUp className="h-3.5 w-3.5" />
                           </button>
@@ -1264,24 +1282,21 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                             type="button"
                             disabled={visualIndex === sourcesTopToBottom.length - 1}
                             onClick={() => props.onMoveSourceOrder(src.id, -1)}
-                            aria-label="Descendre la couche"
-                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-[#8e98aa] hover:bg-[#252b38] disabled:opacity-25"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:bg-[#27273a] disabled:opacity-25"
                           >
                             <ArrowDown className="h-3.5 w-3.5" />
                           </button>
                           <button
                             type="button"
                             onClick={() => props.onDuplicateSource(src.id)}
-                            aria-label="Dupliquer la source"
-                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-[#8e98aa] hover:bg-[#252b38]"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:bg-[#27273a]"
                           >
                             <Copy className="h-3 w-3" />
                           </button>
                           <button
                             type="button"
                             onClick={() => props.onDeleteSource(src.id)}
-                            aria-label="Supprimer la source"
-                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-[#8e98aa] hover:bg-[#dc2626]/20 hover:text-[#fca5a5]"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9ca3b8] hover:text-[#fca5a5]"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -1289,241 +1304,263 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                       );
                     })}
                   </div>
-                )}
 
-                {selectedSource && (
-                  <div className="border-t border-[#252b38] pt-4">
-                    <SourceInspector
-                      source={selectedSource}
-                      activeScene={editableScene}
-                      allScenes={activeCollection.scenes}
-                      devices={devices}
-                      onUpdateSource={props.onUpdateSource}
-                      onUpdateTransform={props.onUpdateTransform}
-                      onRefreshDevices={props.onRefreshDevices}
-                      onStartCameraSource={props.onStartCameraSource}
-                      onStopCameraSource={props.onStopMediaSource}
-                      onStartScreenCapture={props.onStartScreenCapture}
-                      onLoadImageFile={props.onLoadImageFile}
-                      onLoadSlideshowFiles={props.onLoadSlideshowFiles}
-                      onSlideshowStep={props.onSlideshowStep}
-                      onLoadVideoFile={props.onLoadVideoFile}
-                      onLoadAudioFile={props.onLoadAudioFile}
-                      onToggleMediaPlay={props.onToggleMediaPlay}
-                      onLoadNetworkStream={props.onLoadNetworkStream}
-                      onLoadLutFile={props.onLoadLutFile}
-                      onClearLutFile={props.onClearLutFile}
-                      onLoadMaskFile={props.onLoadMaskFile}
-                      onClearMaskFile={props.onClearMaskFile}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* TAB 3: RÉGIE & TRANSITIONS */}
-            {inspectorTab === 'regie' && (
-              <div className="space-y-5">
-                <div>
-                  <h2 className="text-sm font-semibold text-[#e8edf5]">Transitions de régie</h2>
-                  <p className="mt-1 text-xs text-[#8e98aa]">
-                    Réglez les 7 transitions puis pilotez-les avec Cut, le bouton transition ou la
-                    barre verticale T-Bar de la console.
-                  </p>
-                </div>
-                <TransitionPanel
-                  config={transitionConfig}
-                  hasCustomStinger={hasCustomStinger}
-                  onChange={props.onUpdateTransitionConfig}
-                  onLoadLumaMask={props.onLoadLumaMask}
-                  onLoadStingerVideo={props.onLoadStingerVideo}
-                  onClearStingerVideo={props.onClearStingerVideo}
-                />
-              </div>
-            )}
-
-            {/* TAB 4: BASE AUDIO / FORMAT / ENCODER */}
-            {inspectorTab === 'base' && (
-              <div className="space-y-6">
-                <div className="space-y-4">
-                  <h2 className="text-sm font-semibold text-[#e8edf5]">Audio principal</h2>
-                  <VuMeter metrics={audioMetrics} muted={audioMuted} active={audioActive} />
-
-                  <div className="space-y-1.5">
-                    <div className="flex justify-between text-xs">
-                      <span className="text-[#9aa5b8]">Gain général</span>
-                      <span className="font-mono tabular-nums text-[#e8edf5]">
-                        {Math.round(audioGain * 100)} %
-                      </span>
+                  {selectedSource && (
+                    <div className="border-t border-[#27273a] pt-4">
+                      <SourceInspector
+                        source={selectedSource}
+                        activeScene={editableScene}
+                        allScenes={activeCollection.scenes}
+                        devices={devices}
+                        onUpdateSource={props.onUpdateSource}
+                        onUpdateTransform={props.onUpdateTransform}
+                        onRefreshDevices={props.onRefreshDevices}
+                        onStartCameraSource={props.onStartCameraSource}
+                        onStopCameraSource={props.onStopMediaSource}
+                        onStartScreenCapture={props.onStartScreenCapture}
+                        onLoadImageFile={props.onLoadImageFile}
+                        onLoadSlideshowFiles={props.onLoadSlideshowFiles}
+                        onSlideshowStep={props.onSlideshowStep}
+                        onLoadVideoFile={props.onLoadVideoFile}
+                        onLoadAudioFile={props.onLoadAudioFile}
+                        onToggleMediaPlay={props.onToggleMediaPlay}
+                        onLoadNetworkStream={props.onLoadNetworkStream}
+                        onLoadLutFile={props.onLoadLutFile}
+                        onClearLutFile={props.onClearLutFile}
+                        onLoadMaskFile={props.onLoadMaskFile}
+                        onClearMaskFile={props.onClearMaskFile}
+                      />
                     </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={200}
-                      value={Math.round(audioGain * 100)}
-                      onChange={(e) => props.onChangeMicGain(Number(e.target.value) / 100)}
-                      className="studio-slider w-full"
-                    />
-                  </div>
-
-                  {devices.audioInputs.length > 0 && (
-                    <label className="block space-y-1.5">
-                      <span className="text-xs text-[#8e98aa]">Microphone</span>
-                      <select
-                        value={selectedAudioDeviceId}
-                        onChange={(e) => props.onSelectAudioDevice(e.target.value)}
-                        disabled={isRecording}
-                        className="h-10 w-full rounded-lg bg-[#0b0d11] px-3 text-xs text-[#e8edf5] ring-1 ring-[#252b38]"
-                      >
-                        <option value="">Microphone par défaut</option>
-                        {devices.audioInputs.map((d, idx) => (
-                          <option key={d.deviceId} value={d.deviceId}>
-                            {d.label || `Microphone ${idx + 1}`}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={props.onToggleTestTone}
-                    aria-pressed={testToneEnabled}
-                    className={`flex min-h-[38px] w-full items-center justify-between rounded-lg px-3 text-xs font-medium ring-1 ${
-                      testToneEnabled
-                        ? 'bg-[#3b82f6]/15 text-[#93c5fd] ring-[#3b82f6]/45'
-                        : 'bg-[#151921] text-[#9aa5b8] ring-[#252b38]'
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Volume2 className="h-3.5 w-3.5" />
-                      <span>Tonalité de test 1 kHz (−18 dBFS)</span>
-                    </span>
-                    <span>{testToneEnabled ? 'Active' : 'Coupée'}</span>
-                  </button>
                 </div>
+              )}
 
-                <div className="space-y-4 border-t border-[#252b38] pt-5">
-                  <h2 className="text-sm font-semibold text-[#e8edf5]">Format et encodage</h2>
-                  <div className="grid grid-cols-2 gap-2">
+              {inspectorTab === 'regie' && (
+                <div className="space-y-5">
+                  <TransitionPanel
+                    config={transitionConfig}
+                    hasCustomStinger={hasCustomStinger}
+                    onChange={props.onUpdateTransitionConfig}
+                    onLoadLumaMask={props.onLoadLumaMask}
+                    onLoadStingerVideo={props.onLoadStingerVideo}
+                    onClearStingerVideo={props.onClearStingerVideo}
+                  />
+                </div>
+              )}
+
+              {inspectorTab === 'base' && (
+                <div className="space-y-6">
+                  <div className="space-y-4">
+                    <h2 className="text-sm font-semibold text-[#f4f4f8]">Audio principal</h2>
+                    <VuMeter metrics={audioMetrics} muted={audioMuted} active={audioActive} />
+
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between text-xs">
+                        <span className="text-[#9ca3b8]">Gain général</span>
+                        <span className="font-mono tabular-nums text-white">
+                          {Math.round(audioGain * 100)} %
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={200}
+                        value={Math.round(audioGain * 100)}
+                        onChange={(e) => props.onChangeMicGain(Number(e.target.value) / 100)}
+                        className="studio-slider w-full"
+                      />
+                    </div>
+
+                    {devices.audioInputs.length > 0 && (
+                      <label className="block space-y-1.5">
+                        <span className="text-xs text-[#9ca3b8]">Microphone</span>
+                        <select
+                          value={selectedAudioDeviceId}
+                          onChange={(e) => props.onSelectAudioDevice(e.target.value)}
+                          disabled={isRecording}
+                          className="h-10 w-full rounded-lg bg-[#0c0c12] px-3 text-xs text-white ring-1 ring-[#27273a]"
+                        >
+                          <option value="">Microphone par défaut</option>
+                          {devices.audioInputs.map((d, idx) => (
+                            <option key={d.deviceId} value={d.deviceId}>
+                              {d.label || `Microphone ${idx + 1}`}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
                     <button
                       type="button"
-                      disabled={isRecording}
-                      onClick={() => props.onSelectOrientation('landscape')}
-                      className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg text-xs font-medium ring-1 disabled:opacity-45 ${
-                        orientation === 'landscape'
-                          ? 'bg-[#3b82f6]/15 text-[#93c5fd] ring-[#3b82f6]/45'
-                          : 'bg-[#151921] text-[#b4bed0] ring-[#252b38]'
+                      onClick={props.onToggleTestTone}
+                      className={`flex min-h-[38px] w-full items-center justify-between rounded-lg px-3 text-xs font-medium ring-1 ${
+                        testToneEnabled
+                          ? 'bg-[#7c3aed]/20 text-[#ddd6fe] ring-[#7c3aed]/50'
+                          : 'bg-[#1a1a28] text-[#9ca3b8] ring-[#27273a]'
                       }`}
                     >
-                      <RectangleHorizontal className="h-4 w-4" />
-                      <span>Paysage</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isRecording}
-                      onClick={() => props.onSelectOrientation('portrait')}
-                      className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg text-xs font-medium ring-1 disabled:opacity-45 ${
-                        orientation === 'portrait'
-                          ? 'bg-[#3b82f6]/15 text-[#93c5fd] ring-[#3b82f6]/45'
-                          : 'bg-[#151921] text-[#b4bed0] ring-[#252b38]'
-                      }`}
-                    >
-                      <RectangleVertical className="h-4 w-4" />
-                      <span>Portrait</span>
+                      <span>Tonalité de test 1 kHz</span>
+                      <span>{testToneEnabled ? 'Active' : 'Coupée'}</span>
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {RESOLUTION_PRESETS.map((res) => (
+                  <div className="space-y-4 border-t border-[#27273a] pt-5">
+                    <h2 className="text-sm font-semibold text-[#f4f4f8]">Format et encodage</h2>
+                    <div className="grid grid-cols-2 gap-2">
                       <button
-                        key={res.id}
                         type="button"
                         disabled={isRecording}
-                        onClick={() => props.onSelectResolution(res.id)}
-                        className={`min-h-[36px] rounded-lg font-mono text-xs font-medium ring-1 disabled:opacity-45 ${
-                          resolution === res.id
-                            ? 'bg-[#3b82f6]/15 text-[#93c5fd] ring-[#3b82f6]/45'
-                            : 'bg-[#151921] text-[#b4bed0] ring-[#252b38]'
+                        onClick={() => props.onSelectOrientation('landscape')}
+                        className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg text-xs font-medium ring-1 disabled:opacity-45 ${
+                          orientation === 'landscape'
+                            ? 'bg-[#7c3aed] text-white ring-[#7c3aed]'
+                            : 'bg-[#1a1a28] text-[#b4b4cc] ring-[#27273a]'
                         }`}
                       >
-                        {res.id}
+                        <RectangleHorizontal className="h-4 w-4" />
+                        <span>Paysage</span>
                       </button>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {([24, 30, 60] as FrameRatePreset[]).map((fps) => (
                       <button
-                        key={fps}
                         type="button"
                         disabled={isRecording}
-                        onClick={() => props.onSelectFps(fps)}
-                        className={`min-h-[36px] rounded-lg font-mono text-xs font-medium ring-1 disabled:opacity-45 ${
-                          fpsPreset === fps
-                            ? 'bg-[#3b82f6]/15 text-[#93c5fd] ring-[#3b82f6]/45'
-                            : 'bg-[#151921] text-[#b4bed0] ring-[#252b38]'
+                        onClick={() => props.onSelectOrientation('portrait')}
+                        className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg text-xs font-medium ring-1 disabled:opacity-45 ${
+                          orientation === 'portrait'
+                            ? 'bg-[#7c3aed] text-white ring-[#7c3aed]'
+                            : 'bg-[#1a1a28] text-[#b4b4cc] ring-[#27273a]'
                         }`}
                       >
-                        {fps} IPS
+                        <RectangleVertical className="h-4 w-4" />
+                        <span>Portrait</span>
                       </button>
-                    ))}
-                  </div>
+                    </div>
 
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {BITRATE_PRESETS.map((b) => (
-                      <button
-                        key={b.value}
-                        type="button"
-                        disabled={isRecording}
-                        onClick={() => props.onSelectBitrate(b.value)}
-                        className={`min-h-[36px] rounded-lg text-[11px] font-medium ring-1 disabled:opacity-45 ${
-                          bitrate === b.value
-                            ? 'bg-[#3b82f6]/15 text-[#93c5fd] ring-[#3b82f6]/45'
-                            : 'bg-[#151921] text-[#b4bed0] ring-[#252b38]'
-                        }`}
-                      >
-                        {b.label}
-                      </button>
-                    ))}
-                  </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {RESOLUTION_PRESETS.map((res) => (
+                        <button
+                          key={res.id}
+                          type="button"
+                          disabled={isRecording}
+                          onClick={() => props.onSelectResolution(res.id)}
+                          className={`min-h-[36px] rounded-lg font-mono text-xs font-medium ring-1 disabled:opacity-45 ${
+                            resolution === res.id
+                              ? 'bg-[#7c3aed] text-white ring-[#7c3aed]'
+                              : 'bg-[#1a1a28] text-[#b4b4cc] ring-[#27273a]'
+                          }`}
+                        >
+                          {res.id}
+                        </button>
+                      ))}
+                    </div>
 
-                  {supportedCodecs.length > 0 && (
-                    <label className="block space-y-1.5">
-                      <span className="text-xs text-[#8e98aa]">Conteneur / codec</span>
-                      <select
-                        value={selectedMimeType}
-                        onChange={(e) => props.onSelectMimeType(e.target.value)}
-                        disabled={isRecording}
-                        className="h-10 w-full rounded-lg bg-[#0b0d11] px-3 text-xs text-[#e8edf5] ring-1 ring-[#252b38]"
-                      >
-                        {supportedCodecs.map((codec) => (
-                          <option key={codec.mimeType} value={codec.mimeType}>
-                            {codec.label}
-                          </option>
-                        ))}
-                      </select>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {([24, 30, 60] as FrameRatePreset[]).map((fps) => (
+                        <button
+                          key={fps}
+                          type="button"
+                          disabled={isRecording}
+                          onClick={() => props.onSelectFps(fps)}
+                          className={`min-h-[36px] rounded-lg font-mono text-xs font-medium ring-1 disabled:opacity-45 ${
+                            fpsPreset === fps
+                              ? 'bg-[#7c3aed] text-white ring-[#7c3aed]'
+                              : 'bg-[#1a1a28] text-[#b4b4cc] ring-[#27273a]'
+                          }`}
+                        >
+                          {fps} IPS
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {BITRATE_PRESETS.map((b) => (
+                        <button
+                          key={b.value}
+                          type="button"
+                          disabled={isRecording}
+                          onClick={() => props.onSelectBitrate(b.value)}
+                          className={`min-h-[36px] rounded-lg text-[11px] font-medium ring-1 disabled:opacity-45 ${
+                            bitrate === b.value
+                              ? 'bg-[#7c3aed] text-white ring-[#7c3aed]'
+                              : 'bg-[#1a1a28] text-[#b4b4cc] ring-[#27273a]'
+                          }`}
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {supportedCodecs.length > 0 && (
+                      <label className="block space-y-1.5">
+                        <span className="text-xs text-[#9ca3b8]">Conteneur / codec</span>
+                        <select
+                          value={selectedMimeType}
+                          onChange={(e) => props.onSelectMimeType(e.target.value)}
+                          disabled={isRecording}
+                          className="h-10 w-full rounded-lg bg-[#0c0c12] px-3 text-xs text-white ring-1 ring-[#27273a]"
+                        >
+                          {supportedCodecs.map((codec) => (
+                            <option key={codec.mimeType} value={codec.mimeType}>
+                              {codec.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
+                    <label className="flex items-center justify-between text-xs text-[#c7c7dd]">
+                      <span>Repères de cadrage</span>
+                      <input
+                        type="checkbox"
+                        checked={showGuides}
+                        onChange={props.onToggleGuides}
+                        className="h-4 w-4 accent-[#7c3aed]"
+                      />
                     </label>
-                  )}
 
-                  {!hasMp4Support && (
-                    <p className="text-[11px] leading-relaxed text-[#eab308]">
-                      MP4 natif non exposé par ce navigateur : enregistrement WebM réel. Sur Android
-                      natif, MediaCodec + MediaMuxer produisent du MP4 H.264/AAC matériel.
-                    </p>
-                  )}
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => props.onSelectStudioMode('studio')}
+                        className={`min-h-[34px] rounded-lg text-xs font-medium ring-1 ${
+                          studioMode === 'studio'
+                            ? 'bg-[#7c3aed] text-white ring-[#7c3aed]'
+                            : 'bg-[#1a1a28] text-[#b4b4cc] ring-[#27273a]'
+                        }`}
+                      >
+                        Preview / Program
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => props.onSelectStudioMode('simple')}
+                        className={`min-h-[34px] rounded-lg text-xs font-medium ring-1 ${
+                          studioMode === 'simple'
+                            ? 'bg-[#7c3aed] text-white ring-[#7c3aed]'
+                            : 'bg-[#1a1a28] text-[#b4b4cc] ring-[#27273a]'
+                        }`}
+                      >
+                        Simple
+                      </button>
+                    </div>
 
-                  <div className="space-y-1 border-t border-[#252b38] pt-3 text-[11px] text-[#7b869a]">
-                    <p className="truncate font-mono">GPU : {glRendererName}</p>
-                    <p className="font-mono">
-                      Audio : {audioSampleRate ? `${audioSampleRate} Hz` : 'En attente'}
-                    </p>
+                    {!hasMp4Support && (
+                      <p className="text-[11px] leading-relaxed text-[#eab308]">
+                        MP4 natif non exposé par ce navigateur : enregistrement WebM réel. Sur
+                        Android natif, MediaCodec + MediaMuxer produisent du MP4 H.264/AAC.
+                      </p>
+                    )}
+
+                    <div className="space-y-1 border-t border-[#27273a] pt-3 text-[11px] text-[#8e8ea8]">
+                      <p className="truncate font-mono">GPU : {glRendererName}</p>
+                      <p className="font-mono">
+                        Audio : {audioSampleRate ? `${audioSampleRate} Hz` : 'En attente'}
+                      </p>
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
-          </div>
-        </aside>
+              )}
+            </div>
+          </aside>
+        </div>
       )}
     </div>
   );
