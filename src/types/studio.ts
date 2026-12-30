@@ -5,7 +5,7 @@ export type SourceMode = 'camera' | 'testcard';
 export type ResolutionPreset = '360p' | '720p' | '1080p';
 export type FrameRatePreset = 24 | 30 | 60;
 export type BitratePreset = 2500000 | 4500000 | 8000000;
-export type AppTab = 'studio' | 'mixer' | 'stream' | 'recordings' | 'android';
+export type AppTab = 'studio' | 'multicam' | 'mixer' | 'stream' | 'recordings' | 'android';
 
 export interface ResolutionSpec {
   id: ResolutionPreset;
@@ -74,7 +74,7 @@ export interface StudioDeviceList {
 export interface AndroidSourceFile {
   path: string;
   name: string;
-  language: 'kotlin' | 'gradle' | 'xml' | 'markdown';
+  language: 'kotlin' | 'gradle' | 'xml' | 'markdown' | 'yaml' | 'properties';
   summary: string;
   content: string;
 }

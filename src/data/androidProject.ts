@@ -33,9 +33,25 @@ Application Android native (Kotlin, Jetpack Compose, CameraX, OpenGL ES 2.0, Aud
    - Démarrage et arrêt d'un enregistrement MP4
    - Lecture du fichier enregistré dans l'application Galerie / Fichiers (\`Movies/StudioMobile\`)
 
+## Compiler l'APK gratuitement depuis un téléphone (sans ordinateur)
+1. Téléchargez et décompressez ce ZIP (ou utilisez l'onglet **GitHub**).
+2. Créez un dépôt privé ou public sur [github.com](https://github.com) et importez le contenu de ce dossier \`StudioMobile-Android\` (avec le fichier \`.github/workflows/build-apk.yml\`).
+3. Sur GitHub (navigateur ou application mobile GitHub), ouvrez l'onglet **Actions** → **Build Android APK** → **Run workflow**.
+4. Patientez 3 à 5 minutes : téléchargez l'artifact **\`StudioMobile-APK\`**, décompressez-le puis ouvrez **\`app-debug.apk\`** pour l'installer sur votre téléphone Android.
+
+## Capture d'écran (MediaProjection) — Comment tester
+1. Compilez et installez le projet sur un **téléphone Android réel** (Android 10+ pour le son interne, Android 14+ recommandé pour valider \`foregroundServiceType="mediaProjection"\` et \`MediaProjection.Callback\`).
+2. Lancez **Studio Mobile**, acceptez les permissions Caméra, Micro et Notifications (Android 13+).
+3. Appuyez sur **Capture d'écran** : Android affiche la fenêtre système issue de \`createScreenCaptureIntent()\`.
+4. **Tester le refus** : appuyez sur *Annuler* → l'application affiche un message clair, aucun service ne démarre et rien ne plante.
+5. **Tester l'acceptation + son interne** : relancez et acceptez (*Écran entier* ou *Une application*). Vérifiez la notification persistante **« Capture d'écran en cours »**, l'aperçu temps réel via le compositeur OpenGL, et lancez une musique/jeu non-DRM pour voir le niveau **Audio interne (dBFS)** bouger.
+6. **Tester la rotation** : pivotez le téléphone en paysage puis en portrait → \`onConfigurationChanged\` et \`onCapturedContentResize\` redimensionnent le \`VirtualDisplay\` et la \`SurfaceTexture\` OpenGL sans planter.
+7. **Tester l'arrêt** : testez les 3 façons d'arrêter : bouton **Arrêter écran** dans l'app, bouton **Arrêter** dans la notification persistante, et la puce de confidentialité système Android (\`MediaProjection.Callback.onStop()\`).
+
 ## Limitations Android connues & alternatives open source
 - **Double caméra simultanée** : restreint par le matériel sur certains modèles (\`PackageManager.FEATURE_CAMERA_CONCURRENT\`). Alternative : commutation rapide ou caméra USB (UVC) via \`libuvc\`.
-- **Son interne** : bloqué avant Android 10 (API 29) et désactivable par les applications protégées (DRM). Alternative : \`AudioPlaybackCapture\` (API 29+) pour les sources autorisées.
+- **Son interne** : bloqué avant Android 10 (API 29) et désactivable par les applications protégées (DRM / \`ALLOW_CAPTURE_BY_NONE\`). Alternative : \`AudioPlaybackCapture\` (API 29+) pour les sources autorisées.
+- **Rotation & jeton MediaProjection unique (Android 14+)** : un \`Intent\` retourné par \`createScreenCaptureIntent()\` ne peut être utilisé qu'une seule fois ; on conserve la session lors des rotations grâce à \`VirtualDisplay.resize()\`.
 - **Streaming RTMP/SRT (Étape 6)** : utiliser la bibliothèque gratuite et open source **RootEncoder** (\`com.github.pedroSG94.RootEncoder\`).
 `,
   },
@@ -77,10 +93,69 @@ include(":app")
 `,
   },
   {
+    path: 'gradle.properties',
+    name: 'gradle.properties',
+    language: 'properties',
+    summary: 'Activation AndroidX et mémoire JVM pour Gradle / GitHub Actions',
+    content: `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+`,
+  },
+  {
+    path: '.github/workflows/build-apk.yml',
+    name: 'build-apk.yml',
+    language: 'yaml',
+    summary: 'Compilation automatique d’un APK installable dans le cloud (GitHub Actions, gratuit, sans PC)',
+    content: `name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Préparer Android SDK 35
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Installer Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Compiler l'APK Debug
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Publier l'APK téléchargeable
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudioMobile-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+`,
+  },
+  {
     path: 'app/build.gradle.kts',
     name: 'app/build.gradle.kts',
     language: 'gradle',
-    summary: 'Dépendances Jetpack Compose, CameraX 1.4 et Coroutines',
+    summary: 'Dépendances Jetpack Compose, CameraX 1.4, Core KTX, DocumentFile et Coroutines',
     content: `plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -130,6 +205,8 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
 
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     // Étape 6 : Streaming RTMP/RTMPS/SRT (Apache 2.0, gratuit et open source)
@@ -142,7 +219,7 @@ dependencies {
     path: 'app/src/main/AndroidManifest.xml',
     name: 'AndroidManifest.xml',
     language: 'xml',
-    summary: 'Permissions caméra, micro et stockage média Android',
+    summary: 'Permissions caméra, micro, notifications et foregroundService mediaProjection',
     content: `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -151,6 +228,9 @@ dependencies {
 
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
@@ -162,13 +242,19 @@ dependencies {
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".capture.ScreenCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
+            android:stopWithTask="false" />
     </application>
 </manifest>
 `,
@@ -311,7 +397,7 @@ class AudioCaptureEngine(
     path: 'app/src/main/java/fr/studiomobile/app/gl/CameraGlCompositor.kt',
     name: 'CameraGlCompositor.kt',
     language: 'kotlin',
-    summary: 'Moteur de composition OpenGL ES 2.0 (texture OES, miroir, EGL double surface)',
+    summary: 'Compositeur OpenGL ES 2.0 (textures OES caméra + Capture d’écran MediaProjection, redimensionnement sûr)',
     content: `package fr.studiomobile.app.gl
 
 import android.graphics.SurfaceTexture
@@ -328,9 +414,13 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class ActiveGlSource { CAMERA, SCREEN }
 
 /**
- * Compositeur vidéo OpenGL ES 2.0 pilotant deux surfaces EGL :
+ * Compositeur vidéo OpenGL ES 2.0 pilotant deux entrées OES (Caméra + MediaProjection)
+ * vers deux sorties EGL :
  * 1) Aperçu temps réel (SurfaceView / TextureView)
  * 2) Surface d'entrée matérielle de MediaCodec (enregistrement MP4)
  */
@@ -339,6 +429,7 @@ class CameraGlCompositor(
     private val outputWidth: Int,
     private val outputHeight: Int
 ) {
+    private val glLock = Any()
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
@@ -346,14 +437,33 @@ class CameraGlCompositor(
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     private var program = 0
-    private var oesTextureId = 0
+    private var cameraOesTextureId = 0
+    private var screenOesTextureId = 0
+
     var cameraSurfaceTexture: SurfaceTexture? = null
         private set
+    var screenSurfaceTexture: SurfaceTexture? = null
+        private set
+    var screenInputSurface: Surface? = null
+        private set
+
+    private val cameraFrameAvailable = AtomicBoolean(false)
+    private val screenFrameAvailable = AtomicBoolean(false)
+
+    @Volatile
+    var activeSource: ActiveGlSource = ActiveGlSource.CAMERA
 
     @Volatile
     var mirrorHorizontal: Boolean = false
 
-    private val texMatrix = FloatArray(16)
+    @Volatile
+    private var screenWidth: Int = outputWidth
+
+    @Volatile
+    private var screenHeight: Int = outputHeight
+
+    private val cameraTexMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private val screenTexMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val mvpMatrix = FloatArray(16)
 
     private val vertices = floatArrayOf(
@@ -369,7 +479,7 @@ class CameraGlCompositor(
         .put(vertices)
         .apply { position(0) }
 
-    fun initialize(): SurfaceTexture {
+    fun initialize(): SurfaceTexture = synchronized(glLock) {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val versions = IntArray(2)
         EGL14.eglInitialize(eglDisplay, versions, 0, versions, 1)
@@ -397,53 +507,157 @@ class CameraGlCompositor(
         EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
 
         program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER_OES)
-        oesTextureId = createOesTexture()
+        cameraOesTextureId = createOesTexture()
+        screenOesTextureId = createOesTexture()
 
-        return SurfaceTexture(oesTextureId).apply {
+        SurfaceTexture(cameraOesTextureId).apply {
             setDefaultBufferSize(outputWidth, outputHeight)
+            setOnFrameAvailableListener { cameraFrameAvailable.set(true) }
             cameraSurfaceTexture = this
         }
     }
 
-    fun attachEncoderSurface(surface: Surface?) {
+    /**
+     * Crée et retourne la Surface OpenGL ES cible pour MediaProjection.createVirtualDisplay().
+     */
+    fun createScreenInputSurface(width: Int, height: Int): Surface = synchronized(glLock) {
+        releaseScreenSurfaceLocked()
+        val safeW = width.coerceAtLeast(16)
+        val safeH = height.coerceAtLeast(16)
+        screenWidth = safeW
+        screenHeight = safeH
+        val st = SurfaceTexture(screenOesTextureId).apply {
+            setDefaultBufferSize(safeW, safeH)
+            setOnFrameAvailableListener { screenFrameAvailable.set(true) }
+        }
+        screenSurfaceTexture = st
+        val surface = Surface(st)
+        screenInputSurface = surface
+        activeSource = ActiveGlSource.SCREEN
+        surface
+    }
+
+    /**
+     * Met à jour la taille de la texture écran lors d'une rotation ou d'un redimensionnement
+     * Android 14+ (onCapturedContentResize) sans recréer le contexte OpenGL.
+     */
+    fun updateScreenBufferSize(width: Int, height: Int) = synchronized(glLock) {
+        val safeW = width.coerceAtLeast(16)
+        val safeH = height.coerceAtLeast(16)
+        screenWidth = safeW
+        screenHeight = safeH
+        screenSurfaceTexture?.setDefaultBufferSize(safeW, safeH)
+    }
+
+    fun releaseScreenSurface() = synchronized(glLock) {
+        releaseScreenSurfaceLocked()
+        if (activeSource == ActiveGlSource.SCREEN) {
+            activeSource = ActiveGlSource.CAMERA
+        }
+    }
+
+    private fun releaseScreenSurfaceLocked() {
+        screenFrameAvailable.set(false)
+        screenInputSurface?.release()
+        screenInputSurface = null
+        screenSurfaceTexture?.setOnFrameAvailableListener(null)
+        screenSurfaceTexture?.release()
+        screenSurfaceTexture = null
+    }
+
+    fun attachEncoderSurface(surface: Surface?) = synchronized(glLock) {
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
             encoderEglSurface = EGL14.EGL_NO_SURFACE
         }
-        if (surface != null) {
+        if (surface != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
             encoderEglSurface = EGL14.eglCreateWindowSurface(
                 eglDisplay, eglConfig, surface, intArrayOf(EGL14.EGL_NONE), 0
             )
         }
     }
 
-    fun drawFrame(previewWidth: Int, previewHeight: Int, presentationTimeNs: Long) {
-        val st = cameraSurfaceTexture ?: return
-        st.updateTexImage()
-        st.getTransformMatrix(texMatrix)
+    fun drawFrame(previewWidth: Int, previewHeight: Int, presentationTimeNs: Long) = synchronized(glLock) {
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY || previewEglSurface == EGL14.EGL_NO_SURFACE) return
 
-        Matrix.setIdentityM(mvpMatrix, 0)
-        if (mirrorHorizontal) {
-            Matrix.scaleM(mvpMatrix, 0, -1f, 1f, 1f)
+        EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+
+        if (cameraFrameAvailable.getAndSet(false)) {
+            try {
+                cameraSurfaceTexture?.updateTexImage()
+                cameraSurfaceTexture?.getTransformMatrix(cameraTexMatrix)
+            } catch (_: RuntimeException) {
+                // Frame transitoire ignorée pendant une transition ou rotation
+            }
+        }
+        if (screenFrameAvailable.getAndSet(false)) {
+            try {
+                screenSurfaceTexture?.updateTexImage()
+                screenSurfaceTexture?.getTransformMatrix(screenTexMatrix)
+            } catch (_: RuntimeException) {
+                // Frame transitoire ignorée pendant un resize / arrêt MediaProjection
+            }
         }
 
-        // 1) Rendu vers l'aperçu écran
-        EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
-        GLES20.glViewport(0, 0, previewWidth, previewHeight)
-        renderQuad()
+        val useScreen = activeSource == ActiveGlSource.SCREEN && screenSurfaceTexture != null
+        val texId = if (useScreen) screenOesTextureId else cameraOesTextureId
+        val texMatrix = if (useScreen) screenTexMatrix else cameraTexMatrix
+
+        // 1) Rendu vers l'aperçu écran (contain pour la capture d'écran, miroir optionnel pour caméra)
+        GLES20.glViewport(0, 0, previewWidth.coerceAtLeast(1), previewHeight.coerceAtLeast(1))
+        computeMvp(
+            targetW = previewWidth,
+            targetH = previewHeight,
+            sourceW = if (useScreen) screenWidth else outputWidth,
+            sourceH = if (useScreen) screenHeight else outputHeight,
+            contain = useScreen,
+            mirror = !useScreen && mirrorHorizontal
+        )
+        renderQuad(texId, texMatrix)
         EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
         // 2) Rendu vers l'encodeur matériel MediaCodec si un enregistrement est actif
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
             GLES20.glViewport(0, 0, outputWidth, outputHeight)
-            renderQuad()
+            computeMvp(
+                targetW = outputWidth,
+                targetH = outputHeight,
+                sourceW = if (useScreen) screenWidth else outputWidth,
+                sourceH = if (useScreen) screenHeight else outputHeight,
+                contain = useScreen,
+                mirror = !useScreen && mirrorHorizontal
+            )
+            renderQuad(texId, texMatrix)
             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, presentationTimeNs)
             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
         }
     }
 
-    private fun renderQuad() {
+    private fun computeMvp(
+        targetW: Int,
+        targetH: Int,
+        sourceW: Int,
+        sourceH: Int,
+        contain: Boolean,
+        mirror: Boolean
+    ) {
+        Matrix.setIdentityM(mvpMatrix, 0)
+        if (contain && targetW > 0 && targetH > 0 && sourceW > 0 && sourceH > 0) {
+            val targetAspect = targetW.toFloat() / targetH.toFloat()
+            val sourceAspect = sourceW.toFloat() / sourceH.toFloat()
+            if (sourceAspect > targetAspect) {
+                Matrix.scaleM(mvpMatrix, 0, 1f, targetAspect / sourceAspect, 1f)
+            } else {
+                Matrix.scaleM(mvpMatrix, 0, sourceAspect / targetAspect, 1f, 1f)
+            }
+        }
+        if (mirror) {
+            Matrix.scaleM(mvpMatrix, 0, -1f, 1f, 1f)
+        }
+    }
+
+    private fun renderQuad(texId: Int, texMatrix: FloatArray) {
         GLES20.glClearColor(0.055f, 0.063f, 0.078f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
@@ -465,21 +679,27 @@ class CameraGlCompositor(
         GLES20.glUniformMatrix4fv(texLoc, 1, false, texMatrix, 0)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
-    fun release() {
+    fun release() = synchronized(glLock) {
         attachEncoderSurface(null)
+        releaseScreenSurfaceLocked()
+        cameraSurfaceTexture?.setOnFrameAvailableListener(null)
         cameraSurfaceTexture?.release()
+        cameraSurfaceTexture = null
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+            previewEglSurface = EGL14.EGL_NO_SURFACE
         }
         if (eglContext != EGL14.EGL_NO_CONTEXT) {
             EGL14.eglDestroyContext(eglDisplay, eglContext)
+            eglContext = EGL14.EGL_NO_CONTEXT
         }
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglTerminate(eglDisplay)
+            eglDisplay = EGL14.EGL_NO_DISPLAY
         }
     }
 
@@ -706,12 +926,22 @@ class MediaCodecMp4Recorder(
     path: 'app/src/main/java/fr/studiomobile/app/MainActivity.kt',
     name: 'MainActivity.kt',
     language: 'kotlin',
-    summary: 'Interface Jetpack Compose — Étape 1 : Aperçu, bascule caméra, vumètre et enregistrement MP4',
+    summary: 'Interface Jetpack Compose avec source Capture d’écran (MediaProjection), AudioPlaybackCapture, refus, arrêt et rotation',
     content: `package fr.studiomobile.app
 
 import android.Manifest
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -729,8 +959,44 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import fr.studiomobile.app.capture.ScreenCaptureService
+import fr.studiomobile.app.capture.ScreenCaptureUiState
+import fr.studiomobile.app.gl.ActiveGlSource
+import fr.studiomobile.app.gl.CameraGlCompositor
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
+
+    private var compositor: CameraGlCompositor? = null
+    private var renderExecutor = Executors.newSingleThreadScheduledExecutor()
+    private var renderTask: ScheduledFuture<*>? = null
+    private var previewWidth: Int = 1280
+    private var previewHeight: Int = 720
+
+    private var screenService: ScreenCaptureService? = null
+    private var serviceBound = false
+    private var pendingScreenSurfaceAttach = false
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val svc = (binder as? ScreenCaptureService.LocalBinder)?.getService() ?: return
+            screenService = svc
+            serviceBound = true
+            if (pendingScreenSurfaceAttach) {
+                pendingScreenSurfaceAttach = false
+                attachScreenSurfaceToService()
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            screenService = null
+            serviceBound = false
+            compositor?.releaseScreenSurface()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -738,19 +1004,142 @@ class MainActivity : ComponentActivity() {
                 colorScheme = darkColorScheme(
                     background = Color(0xFF0E1014),
                     surface = Color(0xFF151921),
-                    primary = Color(0xFF3B82F6),
+                    primary = Color(0xFF7C3AED),
                     error = Color(0xFFDC2626)
                 )
             ) {
-                StudioBaseScreen()
+                StudioMainScreen(
+                    onSurfaceReady = { surface, w, h -> setupCompositor(surface, w, h) },
+                    onSurfaceSizeChanged = { w, h ->
+                        previewWidth = w
+                        previewHeight = h
+                    },
+                    onSurfaceDestroyed = { releaseCompositor() },
+                    onStartScreenCapture = { resultCode, data, withInternalAudio ->
+                        startScreenCapture(resultCode, data, withInternalAudio)
+                    },
+                    onStopScreenCapture = { stopScreenCapture() },
+                    onSwitchSource = { source ->
+                        compositor?.activeSource = source
+                    }
+                )
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Rotation gérée sans recréer l'Activity ni interrompre MediaProjection
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels.coerceAtLeast(16)
+        val h = metrics.heightPixels.coerceAtLeast(16)
+        val dpi = metrics.densityDpi.coerceAtLeast(120)
+        compositor?.updateScreenBufferSize(w, h)
+        screenService?.resizeVirtualDisplay(w, h, dpi)
+    }
+
+    private fun setupCompositor(surface: android.view.Surface, w: Int, h: Int) {
+        releaseCompositor()
+        previewWidth = w.coerceAtLeast(1)
+        previewHeight = h.coerceAtLeast(1)
+        if (renderExecutor.isShutdown) {
+            renderExecutor = Executors.newSingleThreadScheduledExecutor()
+        }
+        val gl = CameraGlCompositor(surface, previewWidth, previewHeight)
+        compositor = gl
+        renderExecutor.execute {
+            gl.initialize()
+            if (ScreenCaptureService.state.value.isActive && screenService != null) {
+                attachScreenSurfaceToService()
+            }
+        }
+        renderTask = renderExecutor.scheduleAtFixedRate(
+            {
+                compositor?.drawFrame(previewWidth, previewHeight, System.nanoTime())
+            },
+            0L,
+            33L, // ~30 FPS
+            TimeUnit.MILLISECONDS
+        )
+    }
+
+    private fun releaseCompositor() {
+        renderTask?.cancel(false)
+        renderTask = null
+        val gl = compositor
+        compositor = null
+        if (gl != null && !renderExecutor.isShutdown) {
+            renderExecutor.execute { gl.release() }
+        }
+    }
+
+    private fun startScreenCapture(resultCode: Int, data: Intent, withInternalAudio: Boolean) {
+        pendingScreenSurfaceAttach = true
+        // 1) Démarre obligatoirement le service au premier plan de type mediaProjection
+        ScreenCaptureService.start(this, resultCode, data, withInternalAudio)
+        // 2) Se lie au service pour transmettre la Surface du compositeur OpenGL
+        if (!serviceBound) {
+            val intent = Intent(this, ScreenCaptureService::class.java)
+            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        } else {
+            pendingScreenSurfaceAttach = false
+            attachScreenSurfaceToService()
+        }
+    }
+
+    private fun attachScreenSurfaceToService() {
+        val svc = screenService ?: return
+        val gl = compositor ?: return
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels.coerceAtLeast(16)
+        val h = metrics.heightPixels.coerceAtLeast(16)
+        val dpi = metrics.densityDpi.coerceAtLeast(120)
+
+        renderExecutor.execute {
+            val screenSurface = gl.createScreenInputSurface(w, h)
+            runOnUiThread {
+                svc.attachOutputSurface(
+                    surface = screenSurface,
+                    width = w,
+                    height = h,
+                    densityDpi = dpi,
+                    onSizeChanged = { newW, newH ->
+                        compositor?.updateScreenBufferSize(newW, newH)
+                    }
+                )
+            }
+        }
+    }
+
+    private fun stopScreenCapture() {
+        pendingScreenSurfaceAttach = false
+        ScreenCaptureService.stop(this)
+        compositor?.releaseScreenSurface()
+    }
+
+    override fun onDestroy() {
+        releaseCompositor()
+        if (serviceBound) {
+            try { unbindService(serviceConnection) } catch (_: IllegalArgumentException) {}
+            serviceBound = false
+        }
+        renderExecutor.shutdown()
+        super.onDestroy()
     }
 }
 
 @Composable
-private fun StudioBaseScreen() {
+private fun StudioMainScreen(
+    onSurfaceReady: (android.view.Surface, Int, Int) -> Unit,
+    onSurfaceSizeChanged: (Int, Int) -> Unit,
+    onSurfaceDestroyed: () -> Unit,
+    onStartScreenCapture: (Int, Intent, Boolean) -> Unit,
+    onStopScreenCapture: () -> Unit,
+    onSwitchSource: (ActiveGlSource) -> Unit
+) {
     val context = LocalContext.current
+    val screenState: ScreenCaptureUiState by ScreenCaptureService.state.collectAsState()
+
     var permissionsGranted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -760,28 +1149,86 @@ private fun StudioBaseScreen() {
         )
     }
 
-    val launcher = rememberLauncherForActivityResult(
+    val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
-        permissionsGranted = result.values.all { it }
+        permissionsGranted =
+            result[Manifest.permission.CAMERA] == true &&
+            result[Manifest.permission.RECORD_AUDIO] == true
     }
 
-    var useFrontCamera by remember { mutableStateOf(false) }
-    var isMuted by remember { mutableStateOf(false) }
+    var localNotice by remember { mutableStateOf<String?>(null) }
+    var captureInternalAudio by remember { mutableStateOf(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) }
     var isRecording by remember { mutableStateOf(false) }
+
+    // Demande système MediaProjection (createScreenCaptureIntent)
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val data = res.data
+        if (res.resultCode == Activity.RESULT_OK && data != null) {
+            localNotice = null
+            onStartScreenCapture(res.resultCode, data, captureInternalAudio)
+        } else {
+            // Refus géré proprement sans démarrer le service ni planter
+            localNotice = "Autorisation de capture d'écran refusée par l'utilisateur."
+        }
+    }
+
+    // Quand le système coupe la projection, on revient proprement sur la caméra
+    LaunchedEffect(screenState.isActive) {
+        if (!screenState.isActive) {
+            onSwitchSource(ActiveGlSource.CAMERA)
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0E1014))
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "Studio Mobile — Étape 1 : Base",
-            style = MaterialTheme.typography.titleLarge,
-            color = Color(0xFFE8EDF5)
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Studio Mobile — MediaProjection",
+                style = MaterialTheme.typography.titleMedium,
+                color = Color(0xFFE8EDF5)
+            )
+            if (screenState.isActive) {
+                Text(
+                    text = if (screenState.internalAudioActive) {
+                        "ÉCRAN + AUDIO \${screenState.internalAudioDb.toInt()} dBFS"
+                    } else {
+                        "ÉCRAN ACTIF"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF4ADE80)
+                )
+            }
+        }
+
+        // Messages d'état / refus / erreur
+        val message = screenState.errorMessage ?: localNotice ?: screenState.statusMessage
+        if (message != null) {
+            val isError = screenState.errorMessage != null || localNotice != null
+            Surface(
+                color = if (isError) Color(0xFF3F1D24) else Color(0xFF1F2437),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = message,
+                    color = if (isError) Color(0xFFFCA5A5) else Color(0xFFCBD5E1),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
 
         Box(
             modifier = Modifier
@@ -790,66 +1237,92 @@ private fun StudioBaseScreen() {
                 .background(Color(0xFF151921), RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center
         ) {
-            if (!permissionsGranted) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "Autorisez la caméra et le microphone pour démarrer le compositeur OpenGL.",
-                        color = Color(0xFFB4BED0)
-                    )
-                    Button(
-                        onClick = {
-                            launcher.launch(
-                                arrayOf(
-                                    Manifest.permission.CAMERA,
-                                    Manifest.permission.RECORD_AUDIO
-                                )
-                            )
-                        }
-                    ) {
-                        Text("Autoriser caméra et micro")
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                onSurfaceReady(holder.surface, width, height)
+                            }
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                onSurfaceSizeChanged(width, height)
+                            }
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                onSurfaceDestroyed()
+                            }
+                        })
                     }
                 }
-            } else {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        SurfaceView(ctx)
-                        // Brancher CameraGlCompositor(holder.surface) + CameraX Preview.SurfaceProvider
-                    }
-                )
-            }
+            )
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            OutlinedButton(
-                onClick = { useFrontCamera = !useFrontCamera },
-                enabled = permissionsGranted,
-                modifier = Modifier.weight(1f).height(48.dp)
-            ) {
-                Text(if (useFrontCamera) "Caméra avant" else "Caméra arrière")
-            }
-            OutlinedButton(
-                onClick = { isMuted = !isMuted },
-                enabled = permissionsGranted,
-                modifier = Modifier.weight(1f).height(48.dp)
-            ) {
-                Text(if (isMuted) "Micro coupé" else "Micro actif")
-            }
-            Button(
-                onClick = { isRecording = !isRecording },
-                enabled = permissionsGranted,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isRecording) Color(0xFFDC2626) else Color(0xFF3B82F6)
-                ),
-                modifier = Modifier.weight(1.2f).height(48.dp)
-            ) {
-                Text(if (isRecording) "Arrêter MP4" else "Enregistrer MP4")
+            Text(
+                text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    "Son interne (AudioPlaybackCapture)"
+                } else {
+                    "Son interne indisponible (< Android 10)"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFFB4BED0)
+            )
+            Switch(
+                checked = captureInternalAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+                enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !screenState.isActive,
+                onCheckedChange = { captureInternalAudio = it }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (!permissionsGranted) {
+                Button(
+                    onClick = {
+                        val perms = buildList {
+                            add(Manifest.permission.CAMERA)
+                            add(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }.toTypedArray()
+                        permLauncher.launch(perms)
+                    },
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Text("Autoriser permissions")
+                }
+            } else {
+                Button(
+                    onClick = {
+                        if (screenState.isActive) {
+                            onStopScreenCapture()
+                        } else {
+                            val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                                as MediaProjectionManager
+                            screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (screenState.isActive) Color(0xFFDC2626) else Color(0xFF7C3AED)
+                    ),
+                    modifier = Modifier.weight(1.3f).height(48.dp)
+                ) {
+                    Text(if (screenState.isActive) "Arrêter écran" else "Capture d'écran")
+                }
+
+                OutlinedButton(
+                    onClick = { isRecording = !isRecording },
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Text(if (isRecording) "Arrêter MP4" else "Enregistrer")
+                }
             }
         }
     }
@@ -1424,6 +1897,535 @@ class RecordingOutputManager(private val context: Context) {
 }
 `,
   },
+  {
+    path: 'app/src/main/java/fr/studiomobile/app/capture/ScreenCaptureService.kt',
+    name: 'ScreenCaptureService.kt',
+    language: 'kotlin',
+    summary: 'Service foreground mediaProjection complet : Callback avant VirtualDisplay, Surface OpenGL, AudioPlaybackCapture (API 29+), rotation & arrêt sûrs',
+    content: `package fr.studiomobile.app.capture
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.view.Surface
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.log10
+import kotlin.math.sqrt
+
+data class ScreenCaptureUiState(
+    val isActive: Boolean = false,
+    val width: Int = 0,
+    val height: Int = 0,
+    val internalAudioActive: Boolean = false,
+    val internalAudioDb: Float = -60f,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
+)
+
+/**
+ * Service de premier plan obligatoire (Android 14+) pour capturer l'écran (MediaProjection)
+ * et le son interne (AudioPlaybackCapture, Android 10+).
+ *
+ * Ordre strict imposé par Android 14+ (API 34+) :
+ * 1. MainActivity lance createScreenCaptureIntent()
+ * 2. Après RESULT_OK, démarre ScreenCaptureService via startForegroundService()
+ * 3. startForeground(..., ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+ * 4. mediaProjectionManager.getMediaProjection(resultCode, resultData)
+ * 5. projection.registerCallback(...) AVANT createVirtualDisplay(...)
+ * 6. createVirtualDisplay() vers la Surface du compositeur OpenGL
+ */
+class ScreenCaptureService : Service() {
+
+    inner class LocalBinder : Binder() {
+        fun getService(): ScreenCaptureService = this@ScreenCaptureService
+    }
+
+    private val binder = LocalBinder()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val captureLock = Any()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var internalAudioRecord: AudioRecord? = null
+    private var audioJob: Job? = null
+
+    private var currentSurface: Surface? = null
+    private var currentWidth: Int = 0
+    private var currentHeight: Int = 0
+    private var currentDensityDpi: Int = 0
+    private var onDisplaySizeChanged: ((Int, Int) -> Unit)? = null
+    private var wantsInternalAudio: Boolean = true
+    private var isStopping: Boolean = false
+
+    /** Callback PCM 16-bit stéréo 48 kHz pour mixage direct dans MediaCodecMp4Recorder */
+    var onInternalAudioPcm: ((ByteArray, Int, Long) -> Unit)? = null
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopCaptureAndSelf("Capture d'écran arrêtée.")
+            return START_NOT_STICKY
+        }
+
+        wantsInternalAudio = intent?.getBooleanExtra(EXTRA_INTERNAL_AUDIO, true) ?: true
+
+        // 1) Notification persistante + startForeground mediaProjection AVANT getMediaProjection()
+        ensureNotificationChannel()
+        val notification = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            _state.value = ScreenCaptureUiState(
+                errorMessage = "Impossible de démarrer le service mediaProjection : \${e.message}"
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+        }
+
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+            stopCaptureAndSelf(errorMessage = "Jeton MediaProjection invalide ou refusé.")
+            return START_NOT_STICKY
+        }
+
+        synchronized(captureLock) {
+            isStopping = false
+            // Évite toute double initialisation si onStartCommand est rappelé
+            if (mediaProjection != null) {
+                return START_NOT_STICKY
+            }
+            try {
+                val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val projection = mgr.getMediaProjection(resultCode, resultData)
+                    ?: throw IllegalStateException("getMediaProjection() a retourné null.")
+
+                // 2) Enregistrer MediaProjection.Callback OBLIGATOIREMENT avant createVirtualDisplay()
+                val callback = object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        stopCaptureAndSelf("Capture arrêtée par le système Android.")
+                    }
+
+                    override fun onCapturedContentResize(width: Int, height: Int) {
+                        val safeW = width.coerceAtLeast(16)
+                        val safeH = height.coerceAtLeast(16)
+                        mainHandler.post {
+                            onDisplaySizeChanged?.invoke(safeW, safeH)
+                        }
+                        if (currentDensityDpi > 0) {
+                            resizeVirtualDisplay(safeW, safeH, currentDensityDpi)
+                        }
+                    }
+
+                    override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                        _state.update {
+                            it.copy(
+                                statusMessage = if (isVisible) null else "Contenu capturé temporairement masqué."
+                            )
+                        }
+                    }
+                }
+                projection.registerCallback(callback, mainHandler)
+                projectionCallback = callback
+                mediaProjection = projection
+
+                _state.value = ScreenCaptureUiState(
+                    isActive = true,
+                    statusMessage = "Projection prête, connexion au compositeur OpenGL…"
+                )
+
+                // Si la Surface OpenGL a déjà été fournie avant le callback, on démarre tout de suite
+                val surface = currentSurface
+                if (surface != null && currentWidth > 0 && currentHeight > 0) {
+                    createOrReplaceVirtualDisplayLocked(projection, surface, currentWidth, currentHeight, currentDensityDpi)
+                }
+
+                // 3) Son interne (AudioPlaybackCapture — Android 10+ / API 29+)
+                if (wantsInternalAudio) {
+                    startInternalAudioCaptureLocked(projection)
+                } else {
+                    _state.update {
+                        it.copy(
+                            internalAudioActive = false,
+                            statusMessage = "Capture d'écran active (son interne désactivé)."
+                        )
+                    }
+                }
+            } catch (e: SecurityException) {
+                stopCaptureAndSelf(errorMessage = "Accès MediaProjection refusé ou expiré : \${e.message}")
+            } catch (e: Exception) {
+                stopCaptureAndSelf(errorMessage = "Erreur MediaProjection : \${e.message}")
+            }
+        }
+
+        return START_NOT_STICKY
+    }
+
+    /**
+     * Connecte le VirtualDisplay à la Surface du compositeur OpenGL.
+     */
+    fun attachOutputSurface(
+        surface: Surface,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        onSizeChanged: ((Int, Int) -> Unit)? = null
+    ) {
+        synchronized(captureLock) {
+            currentSurface = surface
+            currentWidth = width.coerceAtLeast(16)
+            currentHeight = height.coerceAtLeast(16)
+            currentDensityDpi = densityDpi.coerceAtLeast(120)
+            onDisplaySizeChanged = onSizeChanged
+
+            val projection = mediaProjection ?: return
+            createOrReplaceVirtualDisplayLocked(
+                projection = projection,
+                surface = surface,
+                width = currentWidth,
+                height = currentHeight,
+                densityDpi = currentDensityDpi
+            )
+        }
+    }
+
+    /**
+     * Redimensionne le VirtualDisplay lors d'une rotation portrait/paysage sans couper la session.
+     */
+    fun resizeVirtualDisplay(width: Int, height: Int, densityDpi: Int) {
+        synchronized(captureLock) {
+            val safeW = width.coerceAtLeast(16)
+            val safeH = height.coerceAtLeast(16)
+            val safeDpi = densityDpi.coerceAtLeast(120)
+            currentWidth = safeW
+            currentHeight = safeH
+            currentDensityDpi = safeDpi
+
+            val vd = virtualDisplay ?: return
+            try {
+                vd.resize(safeW, safeH, safeDpi)
+                currentSurface?.let { vd.surface = it }
+                _state.update { it.copy(width = safeW, height = safeH) }
+            } catch (_: Exception) {
+                // Repli propre si le VirtualDisplay est déjà en cours de fermeture
+            }
+        }
+    }
+
+    private fun createOrReplaceVirtualDisplayLocked(
+        projection: MediaProjection,
+        surface: Surface,
+        width: Int,
+        height: Int,
+        densityDpi: Int
+    ) {
+        virtualDisplay?.release()
+        virtualDisplay = projection.createVirtualDisplay(
+            "StudioMobileScreen",
+            width,
+            height,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            surface,
+            null,
+            mainHandler
+        )
+        _state.update {
+            it.copy(
+                isActive = true,
+                width = width,
+                height = height,
+                statusMessage = null
+            )
+        }
+    }
+
+    /**
+     * Capture le son interne des applications autorisées sur Android 10+ (API 29+).
+     * Les apps protégées (DRM / ALLOW_CAPTURE_BY_NONE) restent muettes par politique Android.
+     */
+    @SuppressLint("MissingPermission")
+    private fun startInternalAudioCaptureLocked(projection: MediaProjection, sampleRate: Int = 48_000) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            _state.update {
+                it.copy(
+                    internalAudioActive = false,
+                    statusMessage = "Son interne indisponible avant Android 10 (API 29)."
+                )
+            }
+            return
+        }
+
+        val hasRecordAudio = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasRecordAudio) {
+            _state.update {
+                it.copy(
+                    internalAudioActive = false,
+                    statusMessage = "Permission RECORD_AUDIO requise pour le son interne."
+                )
+            }
+            return
+        }
+
+        try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4096)
+
+            val record = AudioRecord.Builder()
+                .setAudioPlaybackCaptureConfig(config)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(minBuf * 2)
+                .build()
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                _state.update {
+                    it.copy(
+                        internalAudioActive = false,
+                        statusMessage = "AudioPlaybackCapture non initialisé (appareil incompatible)."
+                    )
+                }
+                return
+            }
+
+            internalAudioRecord = record
+            record.startRecording()
+            _state.update { it.copy(internalAudioActive = true) }
+
+            audioJob?.cancel()
+            audioJob = serviceScope.launch {
+                val buffer = ByteArray(4096)
+                while (isActive) {
+                    val read = record.read(buffer, 0, buffer.size)
+                    if (read == AudioRecord.ERROR_DEAD_OBJECT) break
+                    if (read <= 0) continue
+
+                    val sampleCount = read / 2
+                    var sumSquares = 0.0
+                    for (i in 0 until sampleCount) {
+                        val lo = buffer[i * 2].toInt() and 0xFF
+                        val hi = buffer[i * 2 + 1].toInt()
+                        val sample = ((hi shl 8) or lo).toShort() / 32768.0
+                        sumSquares += sample * sample
+                    }
+                    val rms = sqrt(sumSquares / sampleCount.coerceAtLeast(1)).toFloat()
+                    val db = if (rms > 1e-5f) (20f * log10(rms)).coerceIn(-60f, 0f) else -60f
+                    _state.update { it.copy(internalAudioDb = db) }
+
+                    onInternalAudioPcm?.invoke(buffer.copyOf(read), read, System.nanoTime() / 1_000L)
+                }
+            }
+        } catch (e: Exception) {
+            _state.update {
+                it.copy(
+                    internalAudioActive = false,
+                    statusMessage = "Son interne bloqué ou indisponible : \${e.message}"
+                )
+            }
+        }
+    }
+
+    private fun stopCaptureAndSelf(statusMessage: String? = null, errorMessage: String? = null) {
+        synchronized(captureLock) {
+            if (isStopping) return
+            isStopping = true
+
+            audioJob?.cancel()
+            audioJob = null
+
+            internalAudioRecord?.run {
+                try {
+                    if (recordingState == AudioRecord.RECORDSTATE_RECORDING) stop()
+                } catch (_: Throwable) {}
+                try { release() } catch (_: Throwable) {}
+            }
+            internalAudioRecord = null
+
+            virtualDisplay?.run {
+                try { release() } catch (_: Throwable) {}
+            }
+            virtualDisplay = null
+
+            val projection = mediaProjection
+            val cb = projectionCallback
+            mediaProjection = null
+            projectionCallback = null
+            if (projection != null) {
+                if (cb != null) {
+                    try { projection.unregisterCallback(cb) } catch (_: Throwable) {}
+                }
+                try { projection.stop() } catch (_: Throwable) {}
+            }
+            currentSurface = null
+        }
+
+        _state.value = ScreenCaptureUiState(
+            isActive = false,
+            internalAudioActive = false,
+            internalAudioDb = -60f,
+            statusMessage = statusMessage,
+            errorMessage = errorMessage
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        stopCaptureAndSelf()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification {
+        val stopIntent = Intent(this, ScreenCaptureService::class.java).setAction(ACTION_STOP)
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1001,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        return builder
+            .setContentTitle("Studio Mobile — Capture d'écran")
+            .setContentText("Partage d'écran en cours")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setOngoing(true)
+            .addAction(
+                Notification.Action.Builder(
+                    null as android.graphics.drawable.Icon?,
+                    "Arrêter",
+                    stopPendingIntent
+                ).build()
+            )
+            .build()
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "Capture d'écran Studio Mobile",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "studio_screen_capture"
+        private const val NOTIFICATION_ID = 4042
+        private const val EXTRA_RESULT_CODE = "result_code"
+        private const val EXTRA_RESULT_DATA = "result_data"
+        private const val EXTRA_INTERNAL_AUDIO = "internal_audio"
+        private const val ACTION_STOP = "fr.studiomobile.app.capture.STOP"
+
+        private val _state = MutableStateFlow(ScreenCaptureUiState())
+        val state: StateFlow<ScreenCaptureUiState> = _state
+
+        fun start(context: Context, resultCode: Int, data: Intent, withInternalAudio: Boolean = true) {
+            val intent = Intent(context, ScreenCaptureService::class.java).apply {
+                putExtra(EXTRA_RESULT_CODE, resultCode)
+                putExtra(EXTRA_RESULT_DATA, data)
+                putExtra(EXTRA_INTERNAL_AUDIO, withInternalAudio)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.startService(
+                Intent(context, ScreenCaptureService::class.java).setAction(ACTION_STOP)
+            )
+        }
+    }
+}
+`,
+  },
 ];
 
 export const ANDROID_LIMITATIONS = [
@@ -1431,6 +2433,11 @@ export const ANDROID_LIMITATIONS = [
     feature: 'Caméra avant + arrière simultanées',
     constraint: 'Matériellement restreint selon les appareils (Feature FEATURE_CAMERA_CONCURRENT).',
     alternative: 'Bascule rapide avant/arrière par défaut ; double caméra activée uniquement si le chipset le déclare compatible.',
+  },
+  {
+    feature: 'Capture d’écran (MediaProjection)',
+    constraint: 'Android 14+ exige un service foreground mediaProjection avant getMediaProjection(), un Callback avant createVirtualDisplay() et un jeton à usage unique.',
+    alternative: 'Implémenté dans ScreenCaptureService.kt + CameraGlCompositor.kt avec gestion du refus, de l’arrêt système et de la rotation (VirtualDisplay.resize).',
   },
   {
     feature: 'Son interne du téléphone',

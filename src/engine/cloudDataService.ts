@@ -13,7 +13,12 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  db,
+  handleFirestoreError,
+  isFirestoreOfflineError,
+  OperationType,
+} from '../firebase';
 import type { AudioTrackSettings } from '../types/audio';
 import { generateId, type SceneCollection } from '../types/scenes';
 import type {
@@ -201,6 +206,17 @@ export function saveLocalChangeLog(entries: ChangeLogEntry[]): void {
   }
 }
 
+function rethrowFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string
+): never {
+  if (isFirestoreOfflineError(error)) {
+    throw new Error('CLIENT_OFFLINE: Cloud temporairement inaccessible.');
+  }
+  handleFirestoreError(error, operationType, path);
+}
+
 // --- Firestore operations ---
 export async function ensureUserProfile(user: User): Promise<void> {
   const path = `users/${user.uid}`;
@@ -225,12 +241,8 @@ export async function ensureUserProfile(user: User): Promise<void> {
       });
     }
   } catch (error) {
-    handleFirestoreError(error, snapSafeOp('ensure'), path);
+    rethrowFirestoreError(error, OperationType.WRITE, path);
   }
-}
-
-function snapSafeOp(_mode: string): OperationType {
-  return OperationType.WRITE;
 }
 
 export async function saveCloudCollection(uid: string, col: SceneCollection): Promise<void> {
@@ -260,7 +272,7 @@ export async function saveCloudCollection(uid: string, col: SceneCollection): Pr
       });
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    rethrowFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -269,7 +281,7 @@ export async function deleteCloudCollection(uid: string, collectionId: string): 
   try {
     await deleteDoc(doc(db, 'users', uid, 'collections', collectionId));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    rethrowFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -314,7 +326,7 @@ export async function saveCloudStudioSettings(
       });
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    rethrowFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -352,7 +364,7 @@ export async function saveCloudRecordingMeta(
       });
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    rethrowFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -369,7 +381,7 @@ export async function updateCloudRecordingMeta(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    rethrowFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -378,7 +390,7 @@ export async function deleteCloudRecordingMeta(uid: string, recordingId: string)
   try {
     await deleteDoc(doc(db, 'users', uid, 'recordings', recordingId));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    rethrowFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -400,7 +412,7 @@ export async function appendCloudChangeLog(
       createdAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    rethrowFirestoreError(error, OperationType.CREATE, path);
   }
   return {
     id,
@@ -416,7 +428,7 @@ export async function deleteCloudChangeLogEntry(uid: string, entryId: string): P
   try {
     await deleteDoc(doc(db, 'users', uid, 'changelog', entryId));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    rethrowFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -451,7 +463,7 @@ export async function loadCloudSnapshot(uid: string): Promise<CloudSnapshot> {
       })
       .sort((a, b) => b.updatedAt - a.updatedAt);
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, colPath);
+    rethrowFirestoreError(error, OperationType.LIST, colPath);
   }
 
   try {
@@ -476,7 +488,7 @@ export async function loadCloudSnapshot(uid: string): Promise<CloudSnapshot> {
       };
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, settingsPath);
+    rethrowFirestoreError(error, OperationType.GET, settingsPath);
   }
 
   try {
@@ -520,7 +532,7 @@ export async function loadCloudSnapshot(uid: string): Promise<CloudSnapshot> {
       })
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, recPath);
+    rethrowFirestoreError(error, OperationType.LIST, recPath);
   }
 
   try {
@@ -549,7 +561,7 @@ export async function loadCloudSnapshot(uid: string): Promise<CloudSnapshot> {
       })
       .sort((a, b) => b.createdAtMs - a.createdAtMs);
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, logPath);
+    rethrowFirestoreError(error, OperationType.LIST, logPath);
   }
 
   return { collections, settings, recordingsMeta, changelog };

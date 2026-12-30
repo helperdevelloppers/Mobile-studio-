@@ -497,34 +497,57 @@ export function SourceInspector({
 
       {source.type === 'screen' && (
         <div className="space-y-3 border-t border-[#252b38] pt-4">
-          <p className="text-[11px] leading-relaxed text-[#9aa5b8]">
-            Choisissez le type de capture à ouvrir (le navigateur vous demandera ensuite la fenêtre,
-            l’écran ou l’onglet exact). Sur Android natif :{' '}
-            <span className="font-mono">MediaProjection</span>.
-          </p>
+          {!navigator.mediaDevices?.getDisplayMedia ? (
+            <p className="rounded-lg bg-[#f59e0b]/15 px-3 py-2 text-[11px] leading-relaxed text-[#fde68a] ring-1 ring-[#f59e0b]/35">
+              La capture d’écran web n’est pas disponible sur ce navigateur mobile. Ouvrez Studio
+              Mobile sur Chrome/Edge/Firefox ordinateur, ou utilisez l’app Android native (
+              <span className="font-mono">MediaProjection</span>).
+            </p>
+          ) : (() => {
+            try {
+              return window.self !== window.top;
+            } catch {
+              return true;
+            }
+          })() ? (
+            <p className="rounded-lg bg-[#38bdf8]/12 px-3 py-2 text-[11px] leading-relaxed text-[#bae6fd] ring-1 ring-[#38bdf8]/30">
+              Si le navigateur bloque la fenêtre de choix dans l’aperçu intégré, ouvrez
+              l’application dans un onglet Chrome / Edge / Firefox indépendant.
+            </p>
+          ) : (
+            <p className="text-[11px] leading-relaxed text-[#9aa5b8]">
+              Cliquez ci-dessous : Chrome, Edge et Firefox ouvrent directement le sélecteur
+              (onglet, fenêtre ou écran entier).
+            </p>
+          )}
+          <button
+            type="button"
+            onClick={() => onStartScreenCapture(source, false)}
+            className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-[#7c3aed] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#6d28d9]"
+          >
+            <MonitorUp className="h-4 w-4" />
+            <span>Partager écran / fenêtre / onglet</span>
+          </button>
           <div className="grid grid-cols-3 gap-1.5">
             <button
               type="button"
               onClick={() => onStartScreenCapture(source, false, 'monitor')}
-              className="inline-flex min-h-[42px] flex-col items-center justify-center gap-1 rounded-lg bg-[#7c3aed] px-2 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#6d28d9]"
+              className="inline-flex min-h-[36px] flex-col items-center justify-center gap-0.5 rounded-lg bg-[#232336] px-2 py-1 text-[10px] font-medium text-[#e8edf5] ring-1 ring-[#353550] transition-colors hover:bg-[#32324d]"
             >
-              <MonitorUp className="h-3.5 w-3.5" />
               <span>Écran</span>
             </button>
             <button
               type="button"
               onClick={() => onStartScreenCapture(source, false, 'window')}
-              className="inline-flex min-h-[42px] flex-col items-center justify-center gap-1 rounded-lg bg-[#7c3aed] px-2 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#6d28d9]"
+              className="inline-flex min-h-[36px] flex-col items-center justify-center gap-0.5 rounded-lg bg-[#232336] px-2 py-1 text-[10px] font-medium text-[#e8edf5] ring-1 ring-[#353550] transition-colors hover:bg-[#32324d]"
             >
-              <MonitorUp className="h-3.5 w-3.5" />
               <span>Fenêtre</span>
             </button>
             <button
               type="button"
               onClick={() => onStartScreenCapture(source, false, 'browser')}
-              className="inline-flex min-h-[42px] flex-col items-center justify-center gap-1 rounded-lg bg-[#232336] px-2 py-1.5 text-[11px] font-semibold text-[#e8edf5] ring-1 ring-[#353550] transition-colors hover:bg-[#32324d]"
+              className="inline-flex min-h-[36px] flex-col items-center justify-center gap-0.5 rounded-lg bg-[#232336] px-2 py-1 text-[10px] font-medium text-[#e8edf5] ring-1 ring-[#353550] transition-colors hover:bg-[#32324d]"
             >
-              <Globe className="h-3.5 w-3.5" />
               <span>Onglet</span>
             </button>
           </div>

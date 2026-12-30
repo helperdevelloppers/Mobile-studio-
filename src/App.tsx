@@ -28,7 +28,15 @@ import { MediaSourceRegistry } from './engine/MediaSourceRegistry';
 import { SceneCompositor } from './engine/SceneCompositor';
 import { loadSceneCollections, saveSceneCollections } from './engine/sceneStorage';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, signInWithGoogle, signOutAccount } from './firebase';
+import {
+  auth,
+  formatFirestoreUserError,
+  isFirestoreOfflineError,
+  reloadCurrentUser,
+  resendVerificationEmail,
+  signInWithGoogle,
+  signOutAccount,
+} from './firebase';
 import {
   appendCloudChangeLog,
   buildWorkspaceBackupJson,
@@ -60,14 +68,25 @@ import {
 import { AddSourceModal } from './components/AddSourceModal';
 import { AndroidProjectView } from './components/AndroidProjectView';
 import { AudioMixerView } from './components/AudioMixerView';
+import { AuthOnboardingScreen } from './components/AuthOnboardingScreen';
 import { CloudDataModal, type CloudSyncState } from './components/CloudDataModal';
 import { HeaderMenu } from './components/HeaderMenu';
 import { HotkeysModal } from './components/HotkeysModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
+import { MulticamWifiView } from './components/MulticamWifiView';
 import { RecordingsView } from './components/RecordingsView';
+import { RemoteCameraView } from './components/RemoteCameraView';
 import { StatsDock } from './components/StatsDock';
 import { StreamingView } from './components/StreamingView';
+import { StudioTutorialOverlay } from './components/StudioTutorialOverlay';
 import { StudioWorkspace, type InspectorTab } from './components/StudioWorkspace';
+import { MulticamDirectorClient } from './engine/MulticamSignaling';
+import {
+  generateRoomCode,
+  normalizeRoomCode,
+  type RemoteCameraCommand,
+  type RemoteCameraLive,
+} from './types/multicam';
 import {
   ReplayBufferEngine,
   type ReplayBufferStatus,
@@ -157,7 +176,57 @@ function cloneSceneForStaging(scene: SceneItem): SceneItem {
   };
 }
 
+function readInitialRemoteCamRoom(): string | null {
+  try {
+    const raw = new URLSearchParams(window.location.search).get('cam');
+    if (!raw) return null;
+    const normalized = normalizeRoomCode(raw);
+    return normalized.length >= 3 ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadOrCreateMulticamRoomId(): string {
+  try {
+    const existing = window.localStorage.getItem('studio-mobile.multicam-room');
+    if (existing) {
+      const clean = normalizeRoomCode(existing);
+      if (clean.length >= 3) return clean;
+    }
+    const created = generateRoomCode();
+    window.localStorage.setItem('studio-mobile.multicam-room', created);
+    return created;
+  } catch {
+    return generateRoomCode();
+  }
+}
+
 export default function App() {
+  const [remoteCamRoomId, setRemoteCamRoomId] = useState<string | null>(readInitialRemoteCamRoom);
+
+  if (remoteCamRoomId) {
+    return (
+      <RemoteCameraView
+        roomId={remoteCamRoomId}
+        onExit={() => {
+          try {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('cam');
+            window.history.replaceState({}, '', url.toString());
+          } catch {
+            // Ignore history restriction
+          }
+          setRemoteCamRoomId(null);
+        }}
+      />
+    );
+  }
+
+  return <StudioMainApp />;
+}
+
+function StudioMainApp() {
   const initialLocalSettingsRef = useRef<Partial<PersistedStudioSettings> | null>(null);
   if (initialLocalSettingsRef.current === null) {
     initialLocalSettingsRef.current = loadLocalStudioSettings();
@@ -263,6 +332,7 @@ export default function App() {
   const [recordedBytes, setRecordedBytes] = useState(0);
   const [recordingError, setRecordingError] = useState<string | null>(null);
   const [snapshotFeedback, setSnapshotFeedback] = useState<string | null>(null);
+  const [screenCaptureNotice, setScreenCaptureNotice] = useState<string | null>(null);
   const [recordedAssets, setRecordedAssets] = useState<RecordedAsset[]>([]);
 
   // OBS Extra Tools: Replay Buffer, Stats Dock, Hotkeys
@@ -282,10 +352,28 @@ export default function App() {
     () => initSettings?.hotkeysEnabled ?? true
   );
 
+  // Multicaméra Wi-Fi (WebRTC + QR code pairing)
+  const [multicamRoomId, setMulticamRoomId] = useState<string>(loadOrCreateMulticamRoomId);
+  const [multicamSignalConnected, setMulticamSignalConnected] = useState(false);
+  const [multicamSignalError, setMulticamSignalError] = useState<string | null>(null);
+  const [remoteCameras, setRemoteCameras] = useState<RemoteCameraLive[]>([]);
+  const multicamDirectorRef = useRef<MulticamDirectorClient | null>(null);
+  const wifiVideoElsRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const wifiAudioTracksRef = useRef<Map<string, string>>(new Map());
+
   // Cloud & Local Data Persistence State
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authGateBypassed, setAuthGateBypassed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('studio-mobile-auth-gate-v1') === 'local';
+    } catch {
+      return false;
+    }
+  });
+  const [authScreenForced, setAuthScreenForced] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
   const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('local');
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number | null>(null);
@@ -645,22 +733,8 @@ export default function App() {
     assetsRef.current = recordedAssets;
   }, [recordedAssets]);
 
-  // Listen to Firebase Auth state & auto-hydrate cloud data
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-      if (!user) {
-        cloudHydratedUidRef.current = null;
-        setCloudSyncState('local');
-        setCloudSyncError(null);
-        return;
-      }
-      if (!user.emailVerified) {
-        setCloudSyncState('error');
-        setCloudSyncError('Adresse email non vérifiée pour la synchronisation.');
-        return;
-      }
+  const hydrateUserCloud = useCallback(
+    async (user: User) => {
       if (cloudHydratedUidRef.current === user.uid) return;
       setCloudSyncState('syncing');
       setCloudSyncError(null);
@@ -682,12 +756,68 @@ export default function App() {
         setLastSyncedAtMs(Date.now());
         setCloudSyncState('synced');
       } catch (err) {
+        if (isFirestoreOfflineError(err)) {
+          setCloudSyncState('local');
+          setCloudSyncError(formatFirestoreUserError(err));
+          return;
+        }
         setCloudSyncState('error');
-        setCloudSyncError(err instanceof Error ? err.message : 'Erreur de lecture Firestore.');
+        setCloudSyncError(formatFirestoreUserError(err));
       }
+    },
+    [applyCloudSnapshot]
+  );
+
+  // Automatically retry cloud hydration when browser regains connectivity
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified) return;
+    const onOnline = () => {
+      if (cloudHydratedUidRef.current !== firebaseUser.uid) {
+        void hydrateUserCloud(firebaseUser);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [authReady, firebaseUser, hydrateUserCloud]);
+
+  // Listen to Firebase Auth state & auto-hydrate cloud data
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        cloudHydratedUidRef.current = null;
+        setCloudSyncState('local');
+        setCloudSyncError(null);
+        return;
+      }
+      setAuthScreenForced(false);
+      if (!user.emailVerified) {
+        setCloudSyncState('local');
+        setCloudSyncError(
+          'Vérifiez votre adresse e-mail pour activer la synchronisation cloud.'
+        );
+        return;
+      }
+      await hydrateUserCloud(user);
     });
     return unsub;
-  }, [applyCloudSnapshot]);
+  }, [hydrateUserCloud]);
+
+  const showAuthScreen = authReady && ((!firebaseUser && !authGateBypassed) || authScreenForced);
+
+  // Auto-open tutorial once per new signed-in user or local guest session
+  useEffect(() => {
+    if (!authReady || showAuthScreen) return;
+    const key = `studio-mobile-tutorial-done-v1:${firebaseUser?.uid ?? 'guest'}`;
+    try {
+      if (window.localStorage.getItem(key) !== 'done') {
+        setTutorialOpen(true);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [authReady, showAuthScreen, firebaseUser?.uid]);
 
   // Debounced Firestore sync for scene collections (avoids writes on every drag/keystroke)
   useEffect(() => {
@@ -712,8 +842,8 @@ export default function App() {
           setCloudSyncError(null);
         })
         .catch((err) => {
-          setCloudSyncState('error');
-          setCloudSyncError(err instanceof Error ? err.message : 'Erreur sync collections.');
+          setCloudSyncState(isFirestoreOfflineError(err) ? 'local' : 'error');
+          setCloudSyncError(formatFirestoreUserError(err));
         });
     }, 1500);
     return () => window.clearTimeout(timer);
@@ -735,8 +865,8 @@ export default function App() {
           setCloudSyncError(null);
         })
         .catch((err) => {
-          setCloudSyncState('error');
-          setCloudSyncError(err instanceof Error ? err.message : 'Erreur sync réglages.');
+          setCloudSyncState(isFirestoreOfflineError(err) ? 'local' : 'error');
+          setCloudSyncError(formatFirestoreUserError(err));
         });
     }, 1500);
     return () => window.clearTimeout(timer);
@@ -913,6 +1043,12 @@ export default function App() {
       streamVideoTrackStreamRef.current?.getTracks().forEach((t) => t.stop());
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
       registryRef.current.disposeAll();
+      wifiVideoElsRef.current.forEach((el) => {
+        el.pause();
+        el.srcObject = null;
+      });
+      wifiVideoElsRef.current.clear();
+      wifiAudioTracksRef.current.clear();
       compositorRef.current?.dispose();
       compositorRef.current = null;
       audioEngineRef.current?.dispose();
@@ -1379,6 +1515,15 @@ export default function App() {
     [mutateActiveScene]
   );
 
+  const startScreenCaptureRef = useRef<
+    | ((
+        source: StudioSource,
+        audioOnly: boolean,
+        preferredSurface?: 'monitor' | 'window' | 'browser'
+      ) => Promise<void>)
+    | null
+  >(null);
+
   const handleAddSource = useCallback(
     (type: SourceType) => {
       const source = createSource(type);
@@ -1388,9 +1533,33 @@ export default function App() {
       }));
       setSelectedSourceId(source.id);
       setShowTestCard(false);
+      if (type === 'screen') {
+        void startScreenCaptureRef.current?.(source, false);
+      } else if (type === 'internal_audio') {
+        void startScreenCaptureRef.current?.(source, true, 'browser');
+      }
     },
     [mutateActiveScene]
   );
+
+  const handleQuickScreenCapture = useCallback(() => {
+    const existing = [...activeScene.sources].reverse().find((s) => s.type === 'screen');
+    if (existing) {
+      setSelectedSourceId(existing.id);
+      handleUpdateSource(existing.id, { visible: true });
+      setShowTestCard(false);
+      void startScreenCaptureRef.current?.(existing, false);
+      return;
+    }
+    const created = createSource('screen');
+    mutateActiveScene((scene) => ({
+      ...scene,
+      sources: [...scene.sources, created],
+    }));
+    setSelectedSourceId(created.id);
+    setShowTestCard(false);
+    void startScreenCaptureRef.current?.(created, false);
+  }, [activeScene.sources, handleUpdateSource, mutateActiveScene]);
 
   const handleDuplicateSource = useCallback(
     (sourceId: string) => {
@@ -1569,15 +1738,81 @@ export default function App() {
       audioOnly: boolean,
       preferredSurface?: 'monitor' | 'window' | 'browser'
     ) => {
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+
       if (!navigator.mediaDevices?.getDisplayMedia) {
+        const msg =
+          'Capture d’écran impossible depuis ce navigateur mobile. Utilisez Chrome/Edge/Firefox sur ordinateur, ou l’app Android native (MediaProjection, onglet Android).';
+        setScreenCaptureNotice(msg);
         handleUpdateSource(source.id, {
-          runtimeError:
-            'La capture d’écran / fenêtre (getDisplayMedia) n’est pas disponible sur ce navigateur mobile. Utilisez Chrome/Edge/Firefox sur ordinateur ou l’application Android native (MediaProjection / VirtualDisplay).',
+          runtimeError: msg,
           runtimeStatus: null,
         });
         return;
       }
 
+      // IMPORTANT: Invoke getDisplayMedia() synchronously inside the user click gesture
+      // before React awaits or heavy updates so Chrome, Edge & Firefox never drop activation.
+      const buildOptions = (
+        includeAudio: boolean,
+        includeSurfaceHints: boolean
+      ): DisplayMediaStreamOptions & {
+        selfBrowserSurface?: 'include' | 'exclude';
+        surfaceSwitching?: 'include' | 'exclude';
+      } => {
+        const video: MediaTrackConstraints | boolean = includeSurfaceHints
+          ? preferredSurface
+            ? {
+                displaySurface: preferredSurface,
+                frameRate: { ideal: fpsPreset, max: 60 },
+              }
+            : {
+                frameRate: { ideal: fpsPreset, max: 60 },
+              }
+          : true;
+        const audio: MediaTrackConstraints | boolean = includeAudio
+          ? includeSurfaceHints
+            ? {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              }
+            : true
+          : false;
+        return includeSurfaceHints
+          ? {
+              video,
+              audio,
+              ...(preferredSurface === 'browser' ? {} : { selfBrowserSurface: 'exclude' }),
+              surfaceSwitching: 'include',
+            }
+          : { video, audio };
+      };
+
+      const isUserCancelOrDeny = (e: unknown): boolean =>
+        e instanceof DOMException &&
+        (e.name === 'NotAllowedError' ||
+          e.name === 'PermissionDeniedError' ||
+          e.name === 'AbortError' ||
+          e.name === 'SecurityError');
+
+      let streamPromise: Promise<MediaStream>;
+      try {
+        streamPromise = navigator.mediaDevices.getDisplayMedia(buildOptions(true, true));
+      } catch {
+        streamPromise = navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true,
+        });
+      }
+
+      setScreenCaptureNotice(null);
       handleUpdateSource(source.id, {
         runtimeError: null,
         runtimeStatus:
@@ -1585,65 +1820,19 @@ export default function App() {
             ? 'Choix de la fenêtre…'
             : preferredSurface === 'browser'
               ? 'Choix de l’onglet…'
-              : 'Sélection de l’écran…',
+              : 'Sélection écran / fenêtre / onglet…',
       });
-
-      const buildVideoConstraints = (surface?: 'monitor' | 'window' | 'browser'): MediaTrackConstraints | boolean =>
-        surface
-          ? {
-              displaySurface: surface,
-              frameRate: { ideal: fpsPreset, max: 60 },
-            }
-          : {
-              frameRate: { ideal: fpsPreset, max: 60 },
-            };
-
-      const requestOptions: DisplayMediaStreamOptions & {
-        preferCurrentTab?: boolean;
-        selfBrowserSurface?: 'include' | 'exclude';
-        surfaceSwitching?: 'include' | 'exclude';
-      } = {
-        video: buildVideoConstraints(preferredSurface),
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-        selfBrowserSurface: 'exclude',
-        surfaceSwitching: 'include',
-      };
 
       let stream: MediaStream;
       try {
         try {
-          stream = await navigator.mediaDevices.getDisplayMedia(requestOptions);
+          stream = await streamPromise;
         } catch (firstErr) {
-          // If user cancelled or denied permission, do NOT re-prompt
-          if (
-            firstErr instanceof DOMException &&
-            (firstErr.name === 'NotAllowedError' ||
-              firstErr.name === 'PermissionDeniedError' ||
-              firstErr.name === 'AbortError')
-          ) {
-            throw firstErr;
-          }
-          // Retry with basic video+audio constraints (for browsers rejecting displaySurface/surfaceSwitching)
+          if (isUserCancelOrDeny(firstErr)) throw firstErr;
           try {
-            stream = await navigator.mediaDevices.getDisplayMedia({
-              video: true,
-              audio: true,
-            });
+            stream = await navigator.mediaDevices.getDisplayMedia(buildOptions(true, false));
           } catch (secondErr) {
-            if (
-              secondErr instanceof DOMException &&
-              (secondErr.name === 'NotAllowedError' ||
-                secondErr.name === 'PermissionDeniedError' ||
-                secondErr.name === 'AbortError')
-            ) {
-              throw secondErr;
-            }
-            // Final fallback: video-only (common when capturing a single window without system audio support)
-            if (audioOnly) throw secondErr;
+            if (isUserCancelOrDeny(secondErr) || audioOnly) throw secondErr;
             stream = await navigator.mediaDevices.getDisplayMedia({
               video: true,
               audio: false,
@@ -1656,9 +1845,11 @@ export default function App() {
 
         if (audioOnly && audioTracks.length === 0) {
           stream.getTracks().forEach((t) => t.stop());
+          const msg =
+            'Aucune piste audio partagée. Relancez en choisissant un onglet et cochez « Partager l’audio ».';
+          setScreenCaptureNotice(msg);
           handleUpdateSource(source.id, {
-            runtimeError:
-              'Aucune piste audio n’a été partagée. Relancez la capture en choisissant un onglet et en cochant « Partager l’audio ».',
+            runtimeError: msg,
             runtimeStatus: null,
           });
           return;
@@ -1670,7 +1861,6 @@ export default function App() {
         video.muted = true;
         video.autoplay = true;
 
-        // Wait briefly for metadata so WebGL gets exact dimensions on the very first frame
         await new Promise<void>((resolve) => {
           let settled = false;
           const finish = () => {
@@ -1685,11 +1875,11 @@ export default function App() {
         try {
           await video.play();
         } catch {
-          // Some browsers resolve play() automatically when autoplay is set
+          // Some browsers auto-start playback when autoplay is set
         }
 
-        // Prevent accidental clipping/hiding when adding a screen capture
         registryRef.current.setStream(source.id, stream, video);
+        setShowTestCard(false);
 
         if (audioTracks.length > 0) {
           const engine = ensureAudioEngine();
@@ -1701,7 +1891,6 @@ export default function App() {
           engine.attachAuxStream(source.id, source.name, stream, initial);
         }
 
-        // Stop gracefully when user clicks browser "Stop sharing"
         stream.getTracks().forEach((track) => {
           track.onended = () => {
             registryRef.current.disposeSource(source.id);
@@ -1729,22 +1918,33 @@ export default function App() {
             ? ` ${settings.width}×${settings.height}`
             : '';
 
+        const statusText = audioOnly
+          ? `Audio actif (${surfaceLabel})`
+          : audioTracks.length > 0
+            ? `${surfaceLabel}${resLabel} (vidéo + audio)`
+            : `${surfaceLabel}${resLabel} (vidéo)`;
+
+        setScreenCaptureNotice(null);
         handleUpdateSource(source.id, {
+          visible: true,
           runtimeError: null,
-          runtimeStatus: audioOnly
-            ? `Audio actif (${surfaceLabel})`
-            : audioTracks.length > 0
-              ? `${surfaceLabel}${resLabel} (vidéo + audio)`
-              : `${surfaceLabel}${resLabel} (vidéo)`,
+          runtimeStatus: statusText,
         });
       } catch (err) {
-        const msg =
-          err instanceof DOMException && err.name === 'NotAllowedError'
-            ? err.message?.toLowerCase().includes('permissions policy') ||
-              err.message?.toLowerCase().includes('disallowed')
-              ? 'Capture bloquée par la politique de sécurité du navigateur ou de l’iframe. Ouvrez l’application dans un nouvel onglet (Chrome/Edge/Firefox) pour autoriser la capture d’écran/fenêtre.'
-              : 'Capture annulée ou refusée. Cliquez à nouveau et autorisez l’écran, la fenêtre ou l’onglet souhaité.'
-            : formatMediaError(err, 'Capture d’écran ou de fenêtre annulée ou refusée.');
+        const isPolicyBlock =
+          err instanceof DOMException &&
+          (err.name === 'SecurityError' ||
+            (err.name === 'NotAllowedError' &&
+              (err.message?.toLowerCase().includes('permissions policy') ||
+                err.message?.toLowerCase().includes('disallowed'))));
+        const msg = isPolicyBlock
+          ? 'Capture bloquée par l’aperçu intégré (iframe). Ouvrez Studio Mobile dans un onglet Chrome / Edge / Firefox indépendant pour partager au 1er clic.'
+          : err instanceof DOMException && err.name === 'NotAllowedError'
+            ? inIframe
+              ? 'Capture annulée ou bloquée par l’iframe. Si aucune fenêtre ne s’est ouverte, ouvrez l’appli dans un onglet navigateur indépendant.'
+              : 'Capture annulée. Cliquez à nouveau sur « Écran » pour choisir la fenêtre, l’onglet ou l’écran.'
+            : formatMediaError(err, 'Capture d’écran ou de fenêtre impossible.');
+        setScreenCaptureNotice(msg);
         handleUpdateSource(source.id, {
           runtimeError: msg,
           runtimeStatus: null,
@@ -1753,6 +1953,7 @@ export default function App() {
     },
     [handleUpdateSource, ensureAudioEngine, fpsPreset]
   );
+  startScreenCaptureRef.current = handleStartScreenCapture;
 
   const handleLoadImageFile = useCallback(
     async (sourceId: string, file: File) => {
@@ -2407,7 +2608,7 @@ export default function App() {
 
   // Global OBS-style keyboard hotkeys
   useEffect(() => {
-    if (!hotkeysEnabled) return;
+    if (!hotkeysEnabled || showAuthScreen || tutorialOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
       const target = e.target as HTMLElement | null;
@@ -2467,6 +2668,8 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     hotkeysEnabled,
+    showAuthScreen,
+    tutorialOpen,
     handleTriggerCut,
     handleTriggerTransition,
     handleToggleRecord,
@@ -2520,16 +2723,89 @@ export default function App() {
     await signInWithGoogle();
   }, []);
 
+  const handleOpenEmailAuth = useCallback(() => {
+    setCloudModalOpen(false);
+    setAuthScreenForced(true);
+  }, []);
+
+  const handleResendVerification = useCallback(async () => {
+    await resendVerificationEmail();
+  }, []);
+
+  const handleRefreshVerification = useCallback(async () => {
+    const refreshed = await reloadCurrentUser();
+    if (refreshed) {
+      setFirebaseUser(refreshed);
+      if (refreshed.emailVerified) {
+        await hydrateUserCloud(refreshed);
+        return true;
+      }
+    }
+    return false;
+  }, [hydrateUserCloud]);
+
+  const handleAuthSuccess = useCallback((isNewUser: boolean) => {
+    try {
+      window.localStorage.removeItem('studio-mobile-auth-gate-v1');
+    } catch {
+      // Ignore storage errors
+    }
+    setAuthGateBypassed(false);
+    setAuthScreenForced(false);
+    const uid = auth.currentUser?.uid ?? 'guest';
+    const key = `studio-mobile-tutorial-done-v1:${uid}`;
+    try {
+      if (isNewUser || window.localStorage.getItem(key) !== 'done') {
+        setTutorialOpen(true);
+      }
+    } catch {
+      if (isNewUser) setTutorialOpen(true);
+    }
+  }, []);
+
+  const handleContinueLocal = useCallback(() => {
+    try {
+      window.localStorage.setItem('studio-mobile-auth-gate-v1', 'local');
+    } catch {
+      // Ignore storage errors
+    }
+    setAuthGateBypassed(true);
+    setAuthScreenForced(false);
+    try {
+      if (window.localStorage.getItem('studio-mobile-tutorial-done-v1:guest') !== 'done') {
+        setTutorialOpen(true);
+      }
+    } catch {
+      setTutorialOpen(true);
+    }
+  }, []);
+
+  const handleFinishTutorial = useCallback(() => {
+    const key = `studio-mobile-tutorial-done-v1:${firebaseUser?.uid ?? 'guest'}`;
+    try {
+      window.localStorage.setItem(key, 'done');
+    } catch {
+      // Ignore storage errors
+    }
+    setTutorialOpen(false);
+  }, [firebaseUser?.uid]);
+
   const handleCloudSignOut = useCallback(async () => {
     await signOutAccount();
     cloudHydratedUidRef.current = null;
     setCloudSyncState('local');
     setCloudSyncError(null);
+    setAuthGateBypassed(false);
+    try {
+      window.localStorage.removeItem('studio-mobile-auth-gate-v1');
+    } catch {
+      // Ignore storage errors
+    }
   }, []);
 
   const handleCloudSaveNow = useCallback(async () => {
     if (!firebaseUser?.emailVerified) {
-      throw new Error('Connectez-vous avec un compte Google vérifié.');
+      throw new Error('Connectez-vous avec un compte vérifié.');
     }
     setCloudSyncState('syncing');
     setCloudSyncError(null);
@@ -2552,16 +2828,16 @@ export default function App() {
       setCloudSyncState('synced');
       recordChange('settings', 'manual_sync', 'Sauvegarde manuelle vers Firestore');
     } catch (err) {
-      setCloudSyncState('error');
-      const msg = err instanceof Error ? err.message : 'Erreur de sauvegarde cloud.';
+      const msg = formatFirestoreUserError(err);
+      setCloudSyncState(isFirestoreOfflineError(err) ? 'local' : 'error');
       setCloudSyncError(msg);
-      throw err;
+      throw new Error(msg);
     }
   }, [firebaseUser, recordChange]);
 
   const handleReloadFromCloud = useCallback(async () => {
     if (!firebaseUser?.emailVerified) {
-      throw new Error('Connectez-vous avec un compte Google vérifié.');
+      throw new Error('Connectez-vous avec un compte vérifié.');
     }
     setCloudSyncState('syncing');
     setCloudSyncError(null);
@@ -2571,10 +2847,10 @@ export default function App() {
       setLastSyncedAtMs(Date.now());
       setCloudSyncState('synced');
     } catch (err) {
-      setCloudSyncState('error');
-      const msg = err instanceof Error ? err.message : 'Impossible de recharger depuis Firestore.';
+      const msg = formatFirestoreUserError(err);
+      setCloudSyncState(isFirestoreOfflineError(err) ? 'local' : 'error');
       setCloudSyncError(msg);
-      throw err;
+      throw new Error(msg);
     }
   }, [firebaseUser, applyCloudSnapshot]);
 
@@ -2813,6 +3089,268 @@ export default function App() {
     setStudioMode((prev) => (prev === 'multiview' ? 'studio' : 'multiview'));
   };
 
+  // --- Multicaméra Wi-Fi (WebRTC Director lifecycle & instant switching) ---
+  useEffect(() => {
+    const director = new MulticamDirectorClient(multicamRoomId, {
+      onStatusChange: (connected, error) => {
+        setMulticamSignalConnected(connected);
+        setMulticamSignalError(error);
+      },
+      onCamerasChange: (cams) => {
+        setRemoteCameras(cams);
+        for (const cam of cams) {
+          if (!cam.stream) continue;
+          const srcId = `wifi-${cam.id}`;
+          let videoEl = wifiVideoElsRef.current.get(cam.id);
+          if (!videoEl) {
+            videoEl = document.createElement('video');
+            videoEl.muted = true;
+            videoEl.playsInline = true;
+            videoEl.autoplay = true;
+            wifiVideoElsRef.current.set(cam.id, videoEl);
+          }
+          if (videoEl.srcObject !== cam.stream) {
+            videoEl.srcObject = cam.stream;
+            void videoEl.play().catch(() => {});
+          }
+          registryRef.current.setExternalStream(srcId, cam.stream, videoEl);
+
+          const audioTrack = cam.stream.getAudioTracks()[0];
+          if (audioTrack && wifiAudioTracksRef.current.get(cam.id) !== audioTrack.id) {
+            wifiAudioTracksRef.current.set(cam.id, audioTrack.id);
+            const engine = audioEngineRef.current ?? new AudioCaptureEngine();
+            if (!audioEngineRef.current) {
+              audioEngineRef.current = engine;
+              setAudioSampleRate(engine.getSampleRate());
+            }
+            const audioOnlyStream = new MediaStream([audioTrack]);
+            const initial =
+              audioTracksSettingsRef.current[srcId] ??
+              createDefaultTrackSettings(srcId, cam.label);
+            engine.attachAuxStream(srcId, cam.label, audioOnlyStream, initial);
+            setAudioTracksSettings((prev) =>
+              prev[srcId]
+                ? { ...prev, [srcId]: { ...prev[srcId], label: cam.label } }
+                : { ...prev, [srcId]: initial }
+            );
+          }
+        }
+      },
+      onCameraLeft: (cameraId) => {
+        const srcId = `wifi-${cameraId}`;
+        const videoEl = wifiVideoElsRef.current.get(cameraId);
+        if (videoEl) {
+          videoEl.pause();
+          videoEl.srcObject = null;
+          wifiVideoElsRef.current.delete(cameraId);
+        }
+        wifiAudioTracksRef.current.delete(cameraId);
+        registryRef.current.disposeSource(srcId);
+        audioEngineRef.current?.detachAux(srcId);
+      },
+    });
+
+    multicamDirectorRef.current = director;
+    director.start();
+
+    return () => {
+      director.stop();
+      if (multicamDirectorRef.current === director) {
+        multicamDirectorRef.current = null;
+      }
+    };
+  }, [multicamRoomId]);
+
+  // Keep remote phone tally lights (red EN DIRECT / green APERÇU) synchronized with Studio scenes
+  useEffect(() => {
+    const director = multicamDirectorRef.current;
+    if (!director || remoteCameras.length === 0) return;
+    const pgmCamId = programScene.id.startsWith('scene-wifi-')
+      ? programScene.id.slice('scene-wifi-'.length)
+      : null;
+    const pvwCamId = basePreviewScene.id.startsWith('scene-wifi-')
+      ? basePreviewScene.id.slice('scene-wifi-'.length)
+      : null;
+    for (const cam of remoteCameras) {
+      const desired =
+        cam.id === pgmCamId ? 'program' : cam.id === pvwCamId ? 'preview' : 'idle';
+      if (cam.tally !== desired) {
+        director.setTally(cam.id, desired);
+      }
+    }
+  }, [programScene.id, basePreviewScene.id, remoteCameras]);
+
+  const buildWifiCameraScene = useCallback((cam: RemoteCameraLive): SceneItem => {
+    const source = createSource('camera', {
+      id: `wifi-${cam.id}`,
+      name: cam.label,
+      visible: true,
+      locked: false,
+      facing: cam.facing,
+      mirror: cam.facing === 'user',
+      scaleMode: 'cover',
+      runtimeStatus: 'Wi-Fi WebRTC',
+      transform: {
+        x: 0.5,
+        y: 0.5,
+        width: 1,
+        height: 1,
+        rotation: 0,
+        cropTop: 0,
+        cropRight: 0,
+        cropBottom: 0,
+        cropLeft: 0,
+        opacity: 1,
+      },
+    });
+    return {
+      id: `scene-wifi-${cam.id}`,
+      name: cam.label,
+      sources: [source],
+    };
+  }, []);
+
+  const ensureWifiRuntimeAttached = useCallback((cam: RemoteCameraLive) => {
+    if (!cam.stream) return;
+    const srcId = `wifi-${cam.id}`;
+    let videoEl = wifiVideoElsRef.current.get(cam.id);
+    if (!videoEl) {
+      videoEl = document.createElement('video');
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      wifiVideoElsRef.current.set(cam.id, videoEl);
+    }
+    if (videoEl.srcObject !== cam.stream) {
+      videoEl.srcObject = cam.stream;
+      void videoEl.play().catch(() => {});
+    }
+    registryRef.current.setExternalStream(srcId, cam.stream, videoEl);
+  }, []);
+
+  const handleRegenerateMulticamRoom = useCallback(() => {
+    const nextCode = generateRoomCode();
+    try {
+      window.localStorage.setItem('studio-mobile.multicam-room', nextCode);
+    } catch {
+      // Ignore storage error
+    }
+    wifiVideoElsRef.current.forEach((el) => {
+      el.pause();
+      el.srcObject = null;
+    });
+    wifiVideoElsRef.current.clear();
+    wifiAudioTracksRef.current.clear();
+    setMulticamRoomId(nextCode);
+  }, []);
+
+  const handlePreviewWifiCamera = useCallback(
+    (cam: RemoteCameraLive) => {
+      ensureWifiRuntimeAttached(cam);
+      const sceneId = `scene-wifi-${cam.id}`;
+      const existing = activeCollection.scenes.find((s) => s.id === sceneId);
+      const targetScene = existing ?? buildWifiCameraScene(cam);
+
+      if (!existing) {
+        mutateActiveCollection((col) => ({
+          ...col,
+          scenes: [...col.scenes, targetScene],
+        }));
+      }
+
+      setShowTestCard(false);
+      setPreviewSceneId(sceneId);
+      setPreviewDirty(false);
+      setPreviewDraft(cloneSceneForStaging(targetScene));
+      multicamDirectorRef.current?.setTally(cam.id, 'preview');
+      setActiveTab('studio');
+    },
+    [activeCollection.scenes, buildWifiCameraScene, ensureWifiRuntimeAttached, mutateActiveCollection]
+  );
+
+  const handleTakeWifiCameraLive = useCallback(
+    (cam: RemoteCameraLive) => {
+      ensureWifiRuntimeAttached(cam);
+      const sceneId = `scene-wifi-${cam.id}`;
+      const existing = activeCollection.scenes.find((s) => s.id === sceneId);
+      const targetScene = existing ?? buildWifiCameraScene(cam);
+
+      setShowTestCard(false);
+      if (existing) {
+        handleTakeSceneDirect(sceneId);
+      } else {
+        mutateActiveCollection((col) => ({
+          ...col,
+          activeSceneId: sceneId,
+          scenes: [...col.scenes, targetScene],
+        }));
+      }
+      for (const other of remoteCameras) {
+        if (other.id === cam.id) {
+          multicamDirectorRef.current?.setTally(other.id, 'program');
+        } else if (other.tally === 'program') {
+          multicamDirectorRef.current?.setTally(other.id, 'idle');
+        }
+      }
+      setActiveTab('studio');
+    },
+    [
+      activeCollection.scenes,
+      buildWifiCameraScene,
+      ensureWifiRuntimeAttached,
+      handleTakeSceneDirect,
+      mutateActiveCollection,
+      remoteCameras,
+    ]
+  );
+
+  const handleAddWifiCameraToActiveScene = useCallback(
+    (cam: RemoteCameraLive) => {
+      ensureWifiRuntimeAttached(cam);
+      const srcId = `wifi-${cam.id}`;
+      const hasExisting = activeScene.sources.length > 0;
+      const newSource = createSource('camera', {
+        id: srcId,
+        name: cam.label,
+        visible: true,
+        locked: false,
+        facing: cam.facing,
+        mirror: cam.facing === 'user',
+        scaleMode: 'cover',
+        runtimeStatus: 'Wi-Fi WebRTC',
+        transform: {
+          x: hasExisting ? 0.78 : 0.5,
+          y: hasExisting ? 0.76 : 0.5,
+          width: hasExisting ? 0.36 : 1,
+          height: hasExisting ? 0.36 : 1,
+          rotation: 0,
+          cropTop: 0,
+          cropRight: 0,
+          cropBottom: 0,
+          cropLeft: 0,
+          opacity: 1,
+        },
+      });
+      mutateActiveScene((scn) => {
+        if (scn.sources.some((s) => s.id === srcId)) return scn;
+        return { ...scn, sources: [...scn.sources, newSource] };
+      });
+      setSelectedSourceId(srcId);
+      setShowTestCard(false);
+      setInspectorTab('sources');
+      setInspectorOpen(true);
+      setActiveTab('studio');
+    },
+    [activeScene.sources.length, ensureWifiRuntimeAttached, mutateActiveScene]
+  );
+
+  const handleWifiCameraCommand = useCallback(
+    (cameraId: string, command: RemoteCameraCommand) => {
+      multicamDirectorRef.current?.sendCommand(cameraId, command);
+    },
+    []
+  );
+
   return (
     <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0c0c12] text-[#f4f4f8]">
       {/* Top Broadcast Header */}
@@ -2825,6 +3363,7 @@ export default function App() {
             inspectorTab={inspectorTab}
             isStreaming={isStreaming}
             recordingsCount={recordedAssets.length}
+            wifiCamerasCount={remoteCameras.length}
             statsOpen={statsOpen}
             cloudSyncState={cloudSyncState}
             onSelectTab={handleSelectSidebarTab}
@@ -2833,6 +3372,7 @@ export default function App() {
             onToggleStats={() => setStatsOpen((v) => !v)}
             onOpenHotkeys={() => setHotkeysOpen(true)}
             onOpenCloudData={() => setCloudModalOpen(true)}
+            onOpenTutorial={() => setTutorialOpen(true)}
           />
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#7c3aed] shadow-[0_0_16px_rgba(124,58,237,0.45)] land-short:h-6 land-short:w-6 land-short:rounded-md">
             <Play className="h-4 w-4 fill-white text-white land-short:h-3 land-short:w-3" />
@@ -2998,6 +3538,9 @@ export default function App() {
             recordedBytes={recordedBytes}
             recordingError={recordingError}
             snapshotFeedback={snapshotFeedback}
+            screenCaptureNotice={screenCaptureNotice}
+            onDismissScreenCaptureNotice={() => setScreenCaptureNotice(null)}
+            onQuickScreenCapture={handleQuickScreenCapture}
             replayStatus={replayStatus}
             replayWindowSec={replayWindowSec}
             onChangeReplayWindow={setReplayWindowSec}
@@ -3008,6 +3551,8 @@ export default function App() {
             streamState={streamState}
             onOpenStreamTab={() => setActiveTab('stream')}
             onOpenMixerTab={() => setActiveTab('mixer')}
+            onOpenWifiMulticam={() => setActiveTab('multicam')}
+            wifiCamerasCount={remoteCameras.length}
             onToggleTrackMute={handleToggleTrackMute}
             onChangeTrackVolume={handleChangeTrackVolume}
             transitionConfig={transitionConfig}
@@ -3085,6 +3630,23 @@ export default function App() {
           onCaptureSnapshot={() => void handleCaptureSnapshot()}
         />
       </div>
+
+      {activeTab === 'multicam' && (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0c0c12]">
+          <MulticamWifiView
+            roomId={multicamRoomId}
+            signalConnected={multicamSignalConnected}
+            signalError={multicamSignalError}
+            cameras={remoteCameras}
+            onRegenerateRoom={handleRegenerateMulticamRoom}
+            onPreviewCamera={handlePreviewWifiCamera}
+            onTakeCameraLive={handleTakeWifiCameraLive}
+            onAddCameraToActiveScene={handleAddWifiCameraToActiveScene}
+            onCameraCommand={handleWifiCameraCommand}
+            onBackToStudio={() => setActiveTab('studio')}
+          />
+        </div>
+      )}
 
       {activeTab === 'mixer' && (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0c0c12]">
@@ -3209,12 +3771,39 @@ export default function App() {
         }
         changelog={changelog}
         onSignIn={handleCloudSignIn}
+        onOpenEmailAuth={handleOpenEmailAuth}
+        onResendVerification={handleResendVerification}
+        onRefreshVerification={handleRefreshVerification}
         onSignOut={handleCloudSignOut}
         onSaveNow={handleCloudSaveNow}
         onReloadFromCloud={handleReloadFromCloud}
         onExportBackup={handleExportBackup}
         onImportBackup={handleImportBackup}
         onDeleteLogEntry={handleDeleteLogEntry}
+      />
+
+      {!authReady && (
+        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-[#09090f]">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#7c3aed] shadow-[0_0_28px_rgba(124,58,237,0.45)]">
+            <Play className="h-6 w-6 fill-white text-white" />
+          </div>
+          <p className="text-xs font-medium text-[#9898b0]">Chargement de Studio Mobile…</p>
+        </div>
+      )}
+
+      {showAuthScreen && (
+        <AuthOnboardingScreen
+          onAuthenticated={handleAuthSuccess}
+          onContinueLocal={handleContinueLocal}
+        />
+      )}
+
+      <StudioTutorialOverlay
+        open={!showAuthScreen && tutorialOpen}
+        userName={firebaseUser?.displayName ?? null}
+        needsEmailVerification={Boolean(firebaseUser && !firebaseUser.emailVerified)}
+        onResendVerification={firebaseUser ? handleResendVerification : undefined}
+        onFinish={handleFinishTutorial}
       />
     </div>
   );

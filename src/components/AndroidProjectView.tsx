@@ -38,13 +38,13 @@ export function AndroidProjectView() {
     try {
       const zip = new JSZip();
       for (const file of ANDROID_PROJECT_FILES) {
-        zip.file(`StudioMobile-Etape6/${file.path}`, file.content);
+        zip.file(`StudioMobile-Android/${file.path}`, file.content);
       }
       const blob = await zip.generateAsync({ type: 'blob' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'StudioMobile-Etape6-Android.zip';
+      link.download = 'StudioMobile-MediaProjection-Android.zip';
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -60,13 +60,15 @@ export function AndroidProjectView() {
       <div className="mb-8 flex flex-wrap items-start justify-between gap-4 border-b border-[#252b38] pb-6">
         <div className="max-w-2xl">
           <h1 className="text-2xl font-semibold tracking-tight text-[#e8edf5]">
-            Projet Android natif — Étapes 1 à 6
+            Projet Android natif — MediaProjection & Étapes 1 à 7
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-[#9aa5b8]">
             Cet espace ne peut pas compiler d’APK Android via Gradle directement dans le navigateur.
-            L’onglet Studio exécute l’équivalent temps réel en WebGL / Web Audio / MediaRecorder, et
-            les fichiers ci-dessous contiennent le code source Kotlin et Jetpack Compose prêt pour
-            Android Studio (CameraX, OpenGL ES 2.0, AudioRecord, MediaCodec + MediaMuxer MP4).
+            Le ZIP inclut le projet Kotlin/Jetpack Compose complet (avec{' '}
+            <span className="font-mono text-[#c7d0e0]">MediaProjection</span> et{' '}
+            <span className="font-mono text-[#c7d0e0]">AudioPlaybackCapture</span>) ainsi qu’un
+            workflow <span className="font-mono text-[#c7d0e0]">.github/workflows/build-apk.yml</span>{' '}
+            pour compiler l’APK installable gratuitement depuis votre téléphone sur GitHub Actions.
           </p>
         </div>
 

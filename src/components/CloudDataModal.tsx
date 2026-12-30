@@ -8,6 +8,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  Mail,
   RefreshCw,
   Trash2,
   Upload,
@@ -31,6 +32,9 @@ interface CloudDataModalProps {
   recordingsCloudCount: number;
   changelog: ChangeLogEntry[];
   onSignIn: () => Promise<void>;
+  onOpenEmailAuth: () => void;
+  onResendVerification: () => Promise<void>;
+  onRefreshVerification: () => Promise<boolean>;
   onSignOut: () => Promise<void>;
   onSaveNow: () => Promise<void>;
   onReloadFromCloud: () => Promise<void>;
@@ -83,6 +87,9 @@ export function CloudDataModal({
   recordingsCloudCount,
   changelog,
   onSignIn,
+  onOpenEmailAuth,
+  onResendVerification,
+  onRefreshVerification,
   onSignOut,
   onSaveNow,
   onReloadFromCloud,
@@ -189,19 +196,64 @@ export function CloudDataModal({
                   Déconnexion
                 </button>
               ) : (
-                <button
-                  type="button"
-                  disabled={busy || !authReady}
-                  onClick={() => void runAsync(onSignIn, 'Compte Google connecté.')}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#7c3aed] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#6d28d9] disabled:opacity-50"
-                >
-                  <LogIn className="h-3.5 w-3.5" />
-                  Connexion Google
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || !authReady}
+                    onClick={() => void runAsync(onSignIn, 'Compte Google connecté.')}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#7c3aed] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#6d28d9] disabled:opacity-50"
+                  >
+                    <LogIn className="h-3.5 w-3.5" />
+                    Google
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !authReady}
+                    onClick={onOpenEmailAuth}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#303048] bg-[#1a1a28] px-3 py-2 text-xs font-medium text-[#e2e2f0] transition-colors hover:bg-[#242438] disabled:opacity-50"
+                  >
+                    <Mail className="h-3.5 w-3.5" />
+                    E-mail
+                  </button>
+                </div>
               )}
             </div>
 
-            {user && (
+            {user && !user.emailVerified && (
+              <div className="mt-3.5 flex flex-wrap items-center gap-2 border-t border-[#222234] pt-3.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAsync(onResendVerification, 'E-mail de vérification envoyé.')
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#f59e0b]/40 bg-[#f59e0b]/15 px-3 py-1.5 text-xs font-medium text-[#fde68a] transition-colors hover:bg-[#f59e0b]/25 disabled:opacity-50"
+                >
+                  <Mail className="h-3.5 w-3.5" />
+                  Renvoyer l’e-mail
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAsync(async () => {
+                      const verified = await onRefreshVerification();
+                      if (!verified) {
+                        throw new Error(
+                          'Adresse e-mail toujours non vérifiée. Cliquez sur le lien reçu dans votre boîte mail.'
+                        );
+                      }
+                    }, 'Adresse e-mail vérifiée ! Synchronisation activée.')
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#7c3aed] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#6d28d9] disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  J’ai vérifié
+                </button>
+              </div>
+            )}
+
+            {user && user.emailVerified && (
               <div className="mt-3.5 flex flex-wrap gap-2 border-t border-[#222234] pt-3.5">
                 <button
                   type="button"

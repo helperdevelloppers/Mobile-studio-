@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BookOpen,
   ChevronDown,
   Clapperboard,
   Cloud,
@@ -10,6 +11,7 @@ import {
   Keyboard,
   Layers,
   Menu,
+  QrCode,
   Radio,
   Settings,
   SlidersHorizontal,
@@ -28,6 +30,7 @@ interface HeaderMenuProps {
   inspectorTab: InspectorTab;
   isStreaming: boolean;
   recordingsCount: number;
+  wifiCamerasCount?: number;
   statsOpen: boolean;
   cloudSyncState?: 'local' | 'syncing' | 'synced' | 'error';
   onSelectTab: (tab: AppTab) => void;
@@ -36,10 +39,12 @@ interface HeaderMenuProps {
   onToggleStats: () => void;
   onOpenHotkeys: () => void;
   onOpenCloudData: () => void;
+  onOpenTutorial: () => void;
 }
 
 const ACTIVE_TAB_LABELS: Record<AppTab, string> = {
   studio: 'Studio',
+  multicam: 'Wi-Fi',
   mixer: 'Audio',
   stream: 'Stream',
   recordings: 'Enreg.',
@@ -53,6 +58,7 @@ export function HeaderMenu({
   inspectorTab,
   isStreaming,
   recordingsCount,
+  wifiCamerasCount = 0,
   statsOpen,
   cloudSyncState = 'local',
   onSelectTab,
@@ -61,6 +67,7 @@ export function HeaderMenu({
   onToggleStats,
   onOpenHotkeys,
   onOpenCloudData,
+  onOpenTutorial,
 }: HeaderMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -126,6 +133,15 @@ export function HeaderMenu({
       icon: Video,
       active: activeTab === 'studio' && studioMode === 'multiview',
       onClick: onSelectMulticam,
+    },
+    {
+      id: 'multicam-wifi',
+      label: 'Caméras Wi-Fi (QR)',
+      description: 'Appairer des téléphones WebRTC',
+      icon: QrCode,
+      active: activeTab === 'multicam',
+      badge: wifiCamerasCount > 0 ? String(wifiCamerasCount) : undefined,
+      onClick: () => onSelectTab('multicam'),
     },
     {
       id: 'mixer',
@@ -345,6 +361,15 @@ export function HeaderMenu({
                         : 'bg-[#5b5b75]'
                 }`}
               />
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => runAction(onOpenTutorial)}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#c7c7dd] transition-colors hover:bg-[#202032] hover:text-white"
+            >
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#a78bfa]" />
+              <span className="truncate">Tutoriel de démarrage</span>
             </button>
           </div>
         </div>

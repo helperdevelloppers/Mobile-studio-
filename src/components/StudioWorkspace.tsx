@@ -23,6 +23,7 @@ import {
   Pencil,
   Play,
   Plus,
+  QrCode,
   Radio,
   RectangleHorizontal,
   RectangleVertical,
@@ -119,6 +120,9 @@ interface StudioWorkspaceProps {
   recordedBytes: number;
   recordingError: string | null;
   snapshotFeedback: string | null;
+  screenCaptureNotice?: string | null;
+  onDismissScreenCaptureNotice?: () => void;
+  onQuickScreenCapture: () => void;
   replayStatus: ReplayBufferStatus;
   replayWindowSec: number;
   onChangeReplayWindow: (sec: number) => void;
@@ -129,6 +133,8 @@ interface StudioWorkspaceProps {
   streamState: StreamRuntimeState;
   onOpenStreamTab: () => void;
   onOpenMixerTab: () => void;
+  onOpenWifiMulticam?: () => void;
+  wifiCamerasCount?: number;
   onToggleTrackMute: (trackId: string) => void;
   onChangeTrackVolume: (trackId: string, volume: number) => void;
   // Transition / Régie props
@@ -292,6 +298,7 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
     recordingSeconds,
     recordingError,
     snapshotFeedback,
+    screenCaptureNotice,
     replayStatus,
     replayWindowSec,
     streamConfig,
@@ -413,6 +420,31 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                 className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-[#151520] px-2.5 text-xs font-medium whitespace-nowrap text-[#c4b5fd] ring-1 ring-[#7c3aed]/40 transition-colors hover:bg-[#7c3aed]/20 hover:text-white land-short:min-h-[26px] land-short:px-2 land-short:text-[11px]"
               >
                 <span>Copier PGM</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={props.onQuickScreenCapture}
+              title="Capturer un écran, une fenêtre ou un onglet en un seul clic"
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#7c3aed] px-2.5 text-xs font-semibold whitespace-nowrap text-white shadow-[0_0_12px_rgba(124,58,237,0.3)] transition-colors hover:bg-[#6d28d9] land-short:min-h-[26px] land-short:px-2 land-short:text-[11px]"
+            >
+              <MonitorUp className="h-3.5 w-3.5 shrink-0 land-short:h-3 land-short:w-3" />
+              <span>Écran</span>
+            </button>
+            {props.onOpenWifiMulticam && (
+              <button
+                type="button"
+                onClick={props.onOpenWifiMulticam}
+                title="Connecter d’autres téléphones comme caméras Wi-Fi par QR code (WebRTC)"
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#151520] px-2.5 text-xs font-semibold whitespace-nowrap text-[#c4b5fd] ring-1 ring-[#7c3aed]/45 transition-colors hover:bg-[#7c3aed]/20 hover:text-white land-short:min-h-[26px] land-short:px-2 land-short:text-[11px]"
+              >
+                <QrCode className="h-3.5 w-3.5 shrink-0 land-short:h-3 land-short:w-3" />
+                <span>Wi-Fi</span>
+                {(props.wifiCamerasCount ?? 0) > 0 && (
+                  <span className="rounded-full bg-[#22c55e] px-1.5 py-0.5 font-mono text-[9px] font-bold leading-none text-[#052e16]">
+                    {props.wifiCamerasCount}
+                  </span>
+                )}
               </button>
             )}
             <button
@@ -653,12 +685,27 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
         )}
 
         {/* Inline error / snapshot feedback */}
-        {(recordingError || snapshotFeedback || streamState.error) && (
+        {(recordingError || snapshotFeedback || streamState.error || screenCaptureNotice) && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {(recordingError || streamState.error) && (
               <p className="rounded-lg bg-[#dc2626]/15 px-3 py-1.5 text-[#fca5a5] ring-1 ring-[#dc2626]/35">
                 {recordingError || streamState.error}
               </p>
+            )}
+            {screenCaptureNotice && (
+              <div className="flex items-center gap-2 rounded-lg bg-[#f59e0b]/15 px-3 py-1.5 text-[#fde68a] ring-1 ring-[#f59e0b]/35">
+                <span>{screenCaptureNotice}</span>
+                {props.onDismissScreenCaptureNotice && (
+                  <button
+                    type="button"
+                    onClick={props.onDismissScreenCaptureNotice}
+                    aria-label="Fermer le message"
+                    className="rounded p-0.5 text-[#fde68a]/80 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             )}
             {snapshotFeedback && <p className="text-[#4ade80]">{snapshotFeedback}</p>}
           </div>

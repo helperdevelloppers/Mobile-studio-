@@ -8,6 +8,7 @@ export interface MediaSourceRuntime {
   slideUrls?: string[];
   objectUrls: string[];
   stream?: MediaStream;
+  externalStream?: boolean;
   hls?: Hls;
   lastSlideSwitch?: number;
   currentSlideIndex?: number;
@@ -42,6 +43,20 @@ export class MediaSourceRegistry {
       objectUrls: [],
     };
     this.entries.set(sourceId, entry);
+  }
+
+  /** Registers an externally owned MediaStream (e.g. WebRTC peer) without stopping its tracks on dispose/replace */
+  public setExternalStream(sourceId: string, stream: MediaStream, videoEl: HTMLVideoElement) {
+    const existing = this.entries.get(sourceId);
+    if (existing && existing.externalStream && existing.stream === stream && existing.video === videoEl) {
+      return;
+    }
+    this.entries.set(sourceId, {
+      stream,
+      video: videoEl,
+      externalStream: true,
+      objectUrls: [],
+    });
   }
 
   public setImageFile(sourceId: string, file: File): Promise<HTMLImageElement> {
@@ -275,7 +290,7 @@ export class MediaSourceRegistry {
     if (entry.hls) {
       entry.hls.destroy();
     }
-    if (entry.stream) {
+    if (entry.stream && !entry.externalStream) {
       entry.stream.getTracks().forEach((track) => track.stop());
     }
     if (entry.video) {
