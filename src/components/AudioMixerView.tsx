@@ -1,5 +1,15 @@
 import { useState } from 'react';
-import { Headphones, Mic, MicOff, RotateCcw, Volume2, VolumeX } from 'lucide-react';
+import {
+  Bluetooth,
+  Headphones,
+  Mic,
+  MicOff,
+  RefreshCw,
+  RotateCcw,
+  Speaker,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import {
   DEFAULT_AUDIO_FILTERS,
   MONITOR_MODE_LABELS,
@@ -19,12 +29,67 @@ interface AudioMixerViewProps {
   micActive: boolean;
   testToneEnabled: boolean;
   audioSampleRate: number | null;
+  audioOutputs: MediaDeviceInfo[];
+  selectedAudioOutputId: string;
+  masterMonitorEnabled: boolean;
+  outputRoutingSupported: boolean;
+  canPickAudioOutput: boolean;
+  audioOutputError: string | null;
   onStartMic: () => void;
   onToggleTestTone: () => void;
   onChangeMasterGain: (gain: number) => void;
   onToggleMasterMute: () => void;
+  onToggleMasterMonitor: () => void;
+  onSelectAudioOutput: (deviceId: string) => void;
+  onPickAudioOutput: () => void;
+  onRefreshDevices: () => void;
   onUpdateTrackSettings: (trackId: string, patch: Partial<AudioTrackSettings>) => void;
   onUpdateTrackFilters: (trackId: string, filters: AudioFilterChain) => void;
+}
+
+function classifyOutputLabel(label: string, index: number): {
+  kind: 'bluetooth' | 'wired' | 'speaker' | 'generic';
+  display: string;
+} {
+  const lower = label.toLowerCase();
+  if (!label) {
+    return { kind: 'generic', display: `Sortie audio ${index + 1}` };
+  }
+  if (
+    lower.includes('bluetooth') ||
+    lower.includes('airpods') ||
+    lower.includes('buds') ||
+    lower.includes('bt ') ||
+    lower.includes('wh-') ||
+    lower.includes('wf-') ||
+    lower.includes('sans fil') ||
+    lower.includes('wireless')
+  ) {
+    return { kind: 'bluetooth', display: `Bluetooth — ${label}` };
+  }
+  if (
+    lower.includes('casque') ||
+    lower.includes('headphone') ||
+    lower.includes('headset') ||
+    lower.includes('écouteur') ||
+    lower.includes('earphone') ||
+    lower.includes('jack') ||
+    lower.includes('aux') ||
+    lower.includes('filaire') ||
+    lower.includes('usb')
+  ) {
+    return { kind: 'wired', display: `Casque — ${label}` };
+  }
+  if (
+    lower.includes('speaker') ||
+    lower.includes('haut-parleur') ||
+    lower.includes('haut parleur') ||
+    lower.includes('enceinte') ||
+    lower.includes('interne')
+  ) {
+    return { kind: 'speaker', display: `Haut-parleur — ${label}` };
+  }
+  return { kind: 'generic', display: label };
 }
 
 export function AudioMixerView({
@@ -35,15 +100,32 @@ export function AudioMixerView({
   micActive,
   testToneEnabled,
   audioSampleRate,
+  audioOutputs,
+  selectedAudioOutputId,
+  masterMonitorEnabled,
+  outputRoutingSupported,
+  canPickAudioOutput,
+  audioOutputError,
   onStartMic,
   onToggleTestTone,
   onChangeMasterGain,
   onToggleMasterMute,
+  onToggleMasterMonitor,
+  onSelectAudioOutput,
+  onPickAudioOutput,
+  onRefreshDevices,
   onUpdateTrackSettings,
   onUpdateTrackFilters,
 }: AudioMixerViewProps) {
   const [selectedTrackId, setSelectedTrackId] = useState<string>(tracks[0]?.id ?? 'mic');
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) ?? tracks[0] ?? null;
+  const selectedOutputInfo = (() => {
+    if (!selectedAudioOutputId) return { kind: 'speaker' as const, label: 'Sortie par défaut du système' };
+    const idx = audioOutputs.findIndex((d) => d.deviceId === selectedAudioOutputId);
+    if (idx < 0) return { kind: 'generic' as const, label: 'Sortie sélectionnée' };
+    const info = classifyOutputLabel(audioOutputs[idx].label, idx);
+    return { kind: info.kind, label: info.display };
+  })();
 
   const activeFilterCount = (f: AudioFilterChain) =>
     [
@@ -102,12 +184,123 @@ export function AudioMixerView({
         </div>
       </div>
 
+      {/* Audio Output Routing Card (Speaker / Wired Headset / Bluetooth) */}
+      <section className="rounded-xl bg-[#151520] p-4 ring-1 ring-[#27273a]">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#7c3aed]/20 text-[#c4b5fd]">
+              {selectedOutputInfo.kind === 'bluetooth' ? (
+                <Bluetooth className="h-4 w-4" />
+              ) : selectedOutputInfo.kind === 'wired' ? (
+                <Headphones className="h-4 w-4" />
+              ) : (
+                <Speaker className="h-4 w-4" />
+              )}
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-[#f4f4f8]">
+                Sortie d’écoute (Haut-parleur / Casque / Bluetooth)
+              </h2>
+              <p className="mt-0.5 text-xs text-[#9ca3b8]">
+                Choisissez où écouter le monitoring et le Bus Master sans modifier l’enregistrement.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleMasterMonitor}
+            aria-pressed={masterMonitorEnabled}
+            className={`inline-flex min-h-[38px] items-center gap-2 rounded-lg px-3.5 text-xs font-semibold transition-colors ${
+              masterMonitorEnabled
+                ? 'bg-[#7c3aed] text-white shadow-[0_0_14px_rgba(124,58,237,0.35)]'
+                : 'bg-[#202030] text-[#e2e2f0] ring-1 ring-[#303048] hover:bg-[#2a2a40]'
+            }`}
+          >
+            {masterMonitorEnabled ? (
+              <Volume2 className="h-4 w-4" />
+            ) : (
+              <VolumeX className="h-4 w-4" />
+            )}
+            <span>{masterMonitorEnabled ? 'Écoute Master active' : 'Écouter le Master'}</span>
+          </button>
+        </div>
+
+        <div className="mt-4 flex flex-col gap-2.5 sm:flex-row sm:items-center">
+          <select
+            aria-label="Sortie audio (haut-parleur, casque filaire ou Bluetooth)"
+            value={selectedAudioOutputId}
+            disabled={!outputRoutingSupported}
+            onChange={(e) => onSelectAudioOutput(e.target.value)}
+            className="h-10 flex-1 rounded-lg bg-[#0c0c12] px-3 text-xs text-[#f4f4f8] ring-1 ring-[#2e2e44] focus:outline-none focus:ring-[#7c3aed] disabled:opacity-55"
+          >
+            <option value="">Sortie par défaut du système (tél / casque connecté)</option>
+            {audioOutputs.map((dev, idx) => {
+              const info = classifyOutputLabel(dev.label, idx);
+              return (
+                <option key={dev.deviceId} value={dev.deviceId}>
+                  {info.display}
+                </option>
+              );
+            })}
+          </select>
+
+          <div className="flex items-center gap-2">
+            {canPickAudioOutput && (
+              <button
+                type="button"
+                onClick={onPickAudioOutput}
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#7c3aed] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#6d28d9]"
+              >
+                <Bluetooth className="h-3.5 w-3.5" />
+                <span>Choisir…</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRefreshDevices}
+              title="Actualiser la liste des sorties audio"
+              aria-label="Actualiser les sorties audio"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg bg-[#202030] text-[#d4d4e8] ring-1 ring-[#303048] hover:bg-[#2a2a40] hover:text-white"
+            >
+              <RefreshCw className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {audioOutputError && (
+          <p className="mt-2.5 rounded-lg bg-[#dc2626]/15 px-3 py-2 text-xs text-[#fca5a5] ring-1 ring-[#dc2626]/35">
+            {audioOutputError}
+          </p>
+        )}
+
+        {!outputRoutingSupported && (
+          <p className="mt-2.5 rounded-lg bg-[#232030] px-3 py-2 text-[11px] leading-relaxed text-[#c4b5fd] ring-1 ring-[#7c3aed]/30">
+            Ce navigateur mobile ne permet pas de forcer la sortie audio par code. Branchez votre
+            casque filaire ou connectez votre casque Bluetooth : le téléphone bascule
+            automatiquement. Sur l’application Android native, le fichier{' '}
+            <span className="font-mono">AudioOutputRouter.kt</span> (onglet <strong>Android</strong>)
+            pilote directement haut-parleur, casque filaire et Bluetooth via{' '}
+            <span className="font-mono">AudioManager</span>.
+          </p>
+        )}
+
+        {outputRoutingSupported && audioOutputs.length === 0 && (
+          <p className="mt-2 text-[11px] text-[#8e8ea8]">
+            Activez le micro (ou cliquez sur « Choisir… » si disponible) pour afficher les noms
+            complets de vos haut-parleurs, casques filaires et périphériques Bluetooth.
+          </p>
+        )}
+      </section>
+
       {/* Monitoring feedback reminder */}
-      {tracks.some((t) => t.settings.monitorMode !== 'off') && (
+      {(masterMonitorEnabled || tracks.some((t) => t.settings.monitorMode !== 'off')) && (
         <p className="rounded-lg bg-[#1c212b] px-4 py-2.5 text-xs text-[#c7d0e0] ring-1 ring-[#2e3646]">
-          <Headphones className="mr-2 inline h-3.5 w-3.5 text-[#93c5fd]" />
-          Écoute de contrôle (monitoring) active : utilisez un casque si le micro est ouvert pour
-          éviter l’effet Larsen.
+          <Headphones className="mr-2 inline h-3.5 w-3.5 text-[#a78bfa]" />
+          Écoute active sur <strong>{selectedOutputInfo.label}</strong>
+          {micActive
+            ? ' : utilisez un casque filaire ou Bluetooth (plutôt que le haut-parleur) pour éviter l’effet Larsen avec le micro.'
+            : '.'}
         </p>
       )}
 

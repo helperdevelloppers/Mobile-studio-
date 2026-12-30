@@ -56,6 +56,10 @@ export class AudioCaptureEngine {
   private context: AudioContext;
   private masterGain: GainNode;
   private masterAnalyser: AnalyserNode;
+  private masterMonitorSend: GainNode;
+  private monitorBus: GainNode;
+  private monitorDestination: MediaStreamAudioDestinationNode | null = null;
+  private monitorAudioEl: HTMLAudioElement | null = null;
   private destination: MediaStreamAudioDestinationNode;
   private tracks = new Map<string, TrackDspChain>();
   private mediaElementSources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
@@ -66,10 +70,41 @@ export class AudioCaptureEngine {
 
   private masterGainValue = 1.0;
   private masterMuted = false;
+  private masterMonitorEnabled = false;
+  private currentSinkId = '';
   private masterPeakHoldDb = MIN_DB;
   private masterLastPeakTime = 0;
   private masterBuffer: Float32Array<ArrayBuffer>;
   private dynamicsTimer: number | null = null;
+
+  public static isOutputRoutingSupported(): {
+    supported: boolean;
+    method: 'audio-element' | 'context' | 'none';
+    canSelectPrompt: boolean;
+  } {
+    const canSelectPrompt =
+      typeof navigator !== 'undefined' &&
+      typeof (navigator.mediaDevices as MediaDevices & { selectAudioOutput?: unknown })
+        ?.selectAudioOutput === 'function';
+
+    if (typeof document !== 'undefined') {
+      const testAudio = document.createElement('audio') as HTMLAudioElement & {
+        setSinkId?: (id: string) => Promise<void>;
+      };
+      if (typeof testAudio.setSinkId === 'function') {
+        return { supported: true, method: 'audio-element', canSelectPrompt };
+      }
+    }
+
+    const AudioCtxProto = (window.AudioContext?.prototype ?? null) as
+      | (AudioContext & { setSinkId?: (id: string) => Promise<void> })
+      | null;
+    if (AudioCtxProto && typeof AudioCtxProto.setSinkId === 'function') {
+      return { supported: true, method: 'context', canSelectPrompt };
+    }
+
+    return { supported: false, method: 'none', canSelectPrompt };
+  }
 
   constructor() {
     const AudioCtx =
@@ -80,10 +115,35 @@ export class AudioCaptureEngine {
     this.masterAnalyser = this.context.createAnalyser();
     this.masterAnalyser.fftSize = 1024;
     this.masterAnalyser.smoothingTimeConstant = 0.25;
+    this.masterMonitorSend = this.context.createGain();
+    this.masterMonitorSend.gain.value = 0;
+    this.monitorBus = this.context.createGain();
+    this.monitorBus.gain.value = 1;
     this.destination = this.context.createMediaStreamDestination();
 
     this.masterGain.connect(this.masterAnalyser);
     this.masterGain.connect(this.destination);
+    this.masterGain.connect(this.masterMonitorSend);
+    this.masterMonitorSend.connect(this.monitorBus);
+
+    // Connect monitorBus to an <audio> sink element when setSinkId is supported
+    // so output routing works cleanly without breaking the recording stream.
+    const routing = AudioCaptureEngine.isOutputRoutingSupported();
+    if (routing.method === 'audio-element' && typeof document !== 'undefined') {
+      this.monitorDestination = this.context.createMediaStreamDestination();
+      this.monitorBus.connect(this.monitorDestination);
+      const audioEl = document.createElement('audio');
+      audioEl.autoplay = true;
+      audioEl.setAttribute('playsinline', '');
+      audioEl.srcObject = this.monitorDestination.stream;
+      audioEl.volume = 1;
+      this.monitorAudioEl = audioEl;
+      void audioEl.play().catch(() => {
+        // Playback will resume on next user gesture inside resume()
+      });
+    } else {
+      this.monitorBus.connect(this.context.destination);
+    }
 
     this.masterBuffer = new Float32Array(
       new ArrayBuffer(this.masterAnalyser.fftSize * Float32Array.BYTES_PER_ELEMENT)
@@ -97,6 +157,67 @@ export class AudioCaptureEngine {
   public async resume() {
     if (this.context.state === 'suspended') {
       await this.context.resume();
+    }
+    if (this.monitorAudioEl && this.monitorAudioEl.paused) {
+      await this.monitorAudioEl.play().catch(() => {
+        // Autoplay policy will resolve on next interaction
+      });
+    }
+  }
+
+  public setMasterMonitorEnabled(enabled: boolean) {
+    this.masterMonitorEnabled = enabled;
+    const now = this.context.currentTime;
+    this.masterMonitorSend.gain.setTargetAtTime(enabled ? 1 : 0, now, 0.015);
+    if (enabled) {
+      void this.resume();
+    }
+  }
+
+  public getMasterMonitorEnabled(): boolean {
+    return this.masterMonitorEnabled;
+  }
+
+  public getOutputDeviceId(): string {
+    return this.currentSinkId;
+  }
+
+  public async setOutputDevice(deviceId: string): Promise<{ ok: boolean; error?: string }> {
+    const routing = AudioCaptureEngine.isOutputRoutingSupported();
+    if (!routing.supported) {
+      return {
+        ok: false,
+        error:
+          'Ce navigateur ne permet pas de choisir manuellement la sortie audio. Utilisez la sortie système du téléphone (casque filaire / Bluetooth) ou l’application Android native.',
+      };
+    }
+
+    try {
+      await this.resume();
+      if (routing.method === 'audio-element' && this.monitorAudioEl) {
+        const el = this.monitorAudioEl as HTMLAudioElement & {
+          setSinkId: (id: string) => Promise<void>;
+        };
+        await el.setSinkId(deviceId);
+        await el.play().catch(() => {
+          // Ignore autoplay rejection; resumes on next gesture
+        });
+      } else if (routing.method === 'context') {
+        const ctx = this.context as AudioContext & {
+          setSinkId: (id: string) => Promise<void>;
+        };
+        await ctx.setSinkId(deviceId);
+      }
+      this.currentSinkId = deviceId;
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error && err.message
+            ? `Impossible d’activer cette sortie audio : ${err.message}`
+            : 'Impossible de basculer vers cette sortie audio.',
+      };
     }
   }
 
@@ -206,7 +327,7 @@ export class AudioCaptureEngine {
     faderNode.connect(monitorSend);
     faderNode.connect(programSend);
 
-    monitorSend.connect(ctx.destination);
+    monitorSend.connect(this.monitorBus);
     programSend.connect(this.masterGain);
 
     const chain: TrackDspChain = {
@@ -572,6 +693,14 @@ export class AudioCaptureEngine {
     }
     this.masterGain.disconnect();
     this.masterAnalyser.disconnect();
+    this.masterMonitorSend.disconnect();
+    this.monitorBus.disconnect();
+    this.monitorDestination?.disconnect();
+    if (this.monitorAudioEl) {
+      this.monitorAudioEl.pause();
+      this.monitorAudioEl.srcObject = null;
+      this.monitorAudioEl = null;
+    }
     this.destination.disconnect();
     if (this.context.state !== 'closed') {
       void this.context.close();

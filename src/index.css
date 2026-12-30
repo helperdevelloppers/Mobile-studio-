@@ -1,5 +1,15 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *, .dark-theme, .dark-theme *));
+@custom-variant land (@media (orientation: landscape) and (min-width: 560px));
+@custom-variant land-short (@media (orientation: landscape) and (max-height: 540px));
+@custom-variant land-tablet (@media (orientation: landscape) and (min-height: 541px));
+
+@layer utilities {
+  .safe-px {
+    padding-left: max(0.5rem, env(safe-area-inset-left));
+    padding-right: max(0.5rem, env(safe-area-inset-right));
+  }
+}
 
 @layer base {
   html,

@@ -149,6 +149,9 @@ export class SceneCompositor {
   private toCanvas: HTMLCanvasElement;
   private toCtx: CanvasRenderingContext2D;
   private maskCanvas: HTMLCanvasElement;
+  private captureCanvas: HTMLCanvasElement;
+  private captureCtx: CanvasRenderingContext2D;
+  private captureConsumers = 0;
   private nestedCanvasPool: HTMLCanvasElement[] = [];
 
   private previewTargetCanvas: HTMLCanvasElement | null = null;
@@ -247,6 +250,10 @@ export class SceneCompositor {
 
     const mask = makeCanvas(256, 256);
     this.maskCanvas = mask.c;
+
+    const capture = makeCanvas(w, h);
+    this.captureCanvas = capture.c;
+    this.captureCtx = capture.ctx;
 
     const gl = canvas.getContext('webgl', {
       alpha: false,
@@ -592,7 +599,13 @@ export class SceneCompositor {
   }
 
   public resize(width: number, height: number) {
-    const targets = [this.canvas, this.stageCanvas, this.fromCanvas, this.toCanvas];
+    const targets = [
+      this.canvas,
+      this.stageCanvas,
+      this.fromCanvas,
+      this.toCanvas,
+      this.captureCanvas,
+    ];
     for (const c of targets) {
       if (c.width !== width || c.height !== height) {
         c.width = width;
@@ -600,6 +613,51 @@ export class SceneCompositor {
       }
     }
     this.gl.viewport(0, 0, width, height);
+  }
+
+  /**
+   * Captures the real composited Program output through a dedicated 2D canvas.
+   * Avoids Android Chromium/WebView bugs where WebGL canvas.captureStream() emits zero/black frames.
+   */
+  public createCaptureStream(fps: number): { stream: MediaStream; release: () => void } {
+    this.captureConsumers += 1;
+    // Sync current WebGL frame immediately so frame #0 exists before MediaRecorder.start()
+    this.mirrorOutputToCaptureCanvas();
+    const stream = this.captureCanvas.captureStream(fps);
+    const videoTrack = stream.getVideoTracks()[0] as
+      | (MediaStreamTrack & { requestFrame?: () => void })
+      | undefined;
+    try {
+      videoTrack?.requestFrame?.();
+    } catch {
+      // Optional API
+    }
+
+    let released = false;
+    return {
+      stream,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.captureConsumers = Math.max(0, this.captureConsumers - 1);
+        stream.getTracks().forEach((t) => t.stop());
+      },
+    };
+  }
+
+  private mirrorOutputToCaptureCanvas() {
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    if (w <= 0 || h <= 0) return;
+    if (this.captureCanvas.width !== w || this.captureCanvas.height !== h) {
+      this.captureCanvas.width = w;
+      this.captureCanvas.height = h;
+    }
+    try {
+      this.captureCtx.drawImage(this.canvas, 0, 0, w, h);
+    } catch {
+      // Ignore transient draw error
+    }
   }
 
   public getRendererInfo(): string {
@@ -691,6 +749,11 @@ export class SceneCompositor {
     } else {
       this.renderSceneInto(this.stageCtx, this.state.programSceneId, width, height, now);
       this.drawTextureToGl(this.stageTexture, this.stageCanvas);
+    }
+
+    // Mirror final WebGL Program frame into the 2D capture canvas whenever recording/streaming/replay is active
+    if (this.captureConsumers > 0) {
+      this.mirrorOutputToCaptureCanvas();
     }
 
     // 2) Live Preview canvas (Studio Mode)

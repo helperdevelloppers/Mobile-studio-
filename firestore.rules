@@ -1,0 +1,350 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.displayName, 0, 120)
+        && (!('photoURL' in data) || isValidStr(data.photoURL, 0, 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSceneCollection(data, userId, collectionId) {
+      return data.keys().hasAll(['ownerId', 'id', 'name', 'activeSceneId', 'scenes', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'id', 'name', 'activeSceneId', 'scenes', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.id)
+        && data.id == collectionId
+        && isValidStr(data.name, 1, 100)
+        && isValidId(data.activeSceneId)
+        && data.scenes is list
+        && data.scenes.size() >= 1
+        && data.scenes.size() <= 30
+        && data.scenes[0] is map
+        && data.updatedAtMs is number
+        && data.updatedAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStreamProfile(sp) {
+      return sp is map
+        && sp.keys().hasOnly([
+          'platform',
+          'transport',
+          'rtmpUrl',
+          'relayWsUrl',
+          'whipUrl',
+          'videoBitrateBps',
+          'audioBitrateBps'
+        ])
+        && (!('platform' in sp) || sp.platform in ['twitch', 'youtube', 'kick', 'facebook', 'custom'])
+        && (!('transport' in sp) || sp.transport in ['rtmp_relay', 'whip'])
+        && (!('rtmpUrl' in sp) || isValidStr(sp.rtmpUrl, 0, 300))
+        && (!('relayWsUrl' in sp) || isValidStr(sp.relayWsUrl, 0, 300))
+        && (!('whipUrl' in sp) || isValidStr(sp.whipUrl, 0, 300))
+        && (!('videoBitrateBps' in sp) || (sp.videoBitrateBps is number && sp.videoBitrateBps >= 250000 && sp.videoBitrateBps <= 20000000))
+        && (!('audioBitrateBps' in sp) || (sp.audioBitrateBps is number && sp.audioBitrateBps >= 32000 && sp.audioBitrateBps <= 512000));
+    }
+
+    function isValidStudioSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'activeCollectionId',
+          'studioMode',
+          'orientation',
+          'resolution',
+          'fpsPreset',
+          'bitrate',
+          'showGuides',
+          'replayWindowSec',
+          'hotkeysEnabled',
+          'selectedAudioOutputId',
+          'masterMonitorEnabled',
+          'transitionConfig',
+          'audioTracksSettings',
+          'streamProfile',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'activeCollectionId',
+          'studioMode',
+          'orientation',
+          'resolution',
+          'fpsPreset',
+          'bitrate',
+          'showGuides',
+          'replayWindowSec',
+          'hotkeysEnabled',
+          'selectedAudioOutputId',
+          'masterMonitorEnabled',
+          'transitionConfig',
+          'audioTracksSettings',
+          'streamProfile',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.activeCollectionId)
+        && data.studioMode in ['simple', 'studio', 'multiview']
+        && data.orientation in ['landscape', 'portrait']
+        && data.resolution in ['360p', '720p', '1080p']
+        && data.fpsPreset in [24, 30, 60]
+        && data.bitrate is number
+        && data.bitrate >= 500000
+        && data.bitrate <= 20000000
+        && data.showGuides is bool
+        && data.replayWindowSec in [15, 30, 60]
+        && data.hotkeysEnabled is bool
+        && isValidStr(data.selectedAudioOutputId, 0, 256)
+        && data.masterMonitorEnabled is bool
+        && data.transitionConfig is map
+        && data.transitionConfig.size() <= 20
+        && data.audioTracksSettings is map
+        && data.audioTracksSettings.size() <= 40
+        && isValidStreamProfile(data.streamProfile)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecordingMeta(data, userId, recordingId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'id',
+          'kind',
+          'filename',
+          'sizeBytes',
+          'durationSec',
+          'width',
+          'height',
+          'fps',
+          'mimeType',
+          'formatLabel',
+          'notes',
+          'createdAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'id',
+          'kind',
+          'filename',
+          'sizeBytes',
+          'durationSec',
+          'width',
+          'height',
+          'fps',
+          'mimeType',
+          'formatLabel',
+          'notes',
+          'createdAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.id)
+        && data.id == recordingId
+        && data.kind in ['video', 'image']
+        && isValidStr(data.filename, 1, 200)
+        && data.sizeBytes is number
+        && data.sizeBytes >= 0
+        && data.durationSec is number
+        && data.durationSec >= 0
+        && data.width is number
+        && data.width >= 0
+        && data.width <= 7680
+        && data.height is number
+        && data.height >= 0
+        && data.height <= 4320
+        && data.fps is number
+        && data.fps >= 0
+        && data.fps <= 240
+        && isValidStr(data.mimeType, 1, 120)
+        && isValidStr(data.formatLabel, 1, 60)
+        && isValidStr(data.notes, 0, 500)
+        && data.createdAtMs is number
+        && data.createdAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChangeLog(data, userId, entryId) {
+      return data.keys().hasAll(['ownerId', 'id', 'category', 'action', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'id', 'category', 'action', 'summary', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.id)
+        && data.id == entryId
+        && data.category in ['scene', 'layout', 'settings', 'audio', 'recording', 'stream']
+        && isValidStr(data.action, 1, 64)
+        && isValidStr(data.summary, 1, 240)
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      match /collections/{collectionId} {
+        allow get: if isValidId(userId) && isValidId(collectionId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(collectionId)
+          && isOwner(userId)
+          && isValidSceneCollection(incoming(), userId, collectionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(collectionId)
+          && isOwner(userId)
+          && isValidSceneCollection(incoming(), userId, collectionId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'activeSceneId',
+            'scenes',
+            'updatedAtMs',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(collectionId) && isOwner(userId);
+      }
+
+      match /settings/{settingsId} {
+        allow get: if isValidId(userId) && settingsId == 'studio' && isOwner(userId);
+        allow list: if false;
+        allow create: if isValidId(userId)
+          && settingsId == 'studio'
+          && isOwner(userId)
+          && isValidStudioSettings(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && settingsId == 'studio'
+          && isOwner(userId)
+          && isValidStudioSettings(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'activeCollectionId',
+            'studioMode',
+            'orientation',
+            'resolution',
+            'fpsPreset',
+            'bitrate',
+            'showGuides',
+            'replayWindowSec',
+            'hotkeysEnabled',
+            'selectedAudioOutputId',
+            'masterMonitorEnabled',
+            'transitionConfig',
+            'audioTracksSettings',
+            'streamProfile',
+            'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /recordings/{recordingId} {
+        allow get: if isValidId(userId) && isValidId(recordingId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(recordingId)
+          && isOwner(userId)
+          && isValidRecordingMeta(incoming(), userId, recordingId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(recordingId)
+          && isOwner(userId)
+          && isValidRecordingMeta(incoming(), userId, recordingId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'filename', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(recordingId) && isOwner(userId);
+      }
+
+      match /changelog/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(entryId)
+          && isOwner(userId)
+          && isValidChangeLog(incoming(), userId, entryId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+      }
+    }
+  }
+}

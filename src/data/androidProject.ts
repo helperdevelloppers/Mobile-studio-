@@ -1208,6 +1208,222 @@ data class RtmpStreamConfig(
  */
 `,
   },
+  {
+    path: 'app/src/main/java/fr/studiomobile/app/audio/AudioOutputRouter.kt',
+    name: 'AudioOutputRouter.kt',
+    language: 'kotlin',
+    summary: 'Routage audio natif Android vers haut-parleur, casque filaire ou Bluetooth (AudioManager API 31+ avec compatibilité API 26+).',
+    content: `package fr.studiomobile.app.audio
+
+import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+
+enum class OutputRouteType { SPEAKER, WIRED_HEADSET, BLUETOOTH, DEFAULT }
+
+data class AudioOutputTarget(
+    val id: Int,
+    val label: String,
+    val type: OutputRouteType
+)
+
+class AudioOutputRouter(
+    context: Context,
+    private val onDevicesChanged: (List<AudioOutputTarget>) -> Unit
+) {
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val callback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            onDevicesChanged(listAvailableOutputs())
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            onDevicesChanged(listAvailableOutputs())
+        }
+    }
+
+    fun startListening() {
+        audioManager.registerAudioDeviceCallback(callback, handler)
+        onDevicesChanged(listAvailableOutputs())
+    }
+
+    fun stopListening() {
+        audioManager.unregisterAudioDeviceCallback(callback)
+        clearRoute()
+    }
+
+    fun listAvailableOutputs(): List<AudioOutputTarget> {
+        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return devices.mapNotNull { info ->
+            val type = when (info.type) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> OutputRouteType.SPEAKER
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_HEADSET -> OutputRouteType.WIRED_HEADSET
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER -> OutputRouteType.BLUETOOTH
+                else -> return@mapNotNull null
+            }
+            val label = when (type) {
+                OutputRouteType.SPEAKER -> "Haut-parleur du téléphone"
+                OutputRouteType.WIRED_HEADSET -> "Casque filaire / USB (\${info.productName})"
+                OutputRouteType.BLUETOOTH -> "Bluetooth (\${info.productName})"
+                OutputRouteType.DEFAULT -> "Sortie par défaut"
+            }
+            AudioOutputTarget(id = info.id, label = label, type = type)
+        }
+    }
+
+    fun routeTo(target: AudioOutputTarget): Boolean {
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val match = audioManager.availableCommunicationDevices.firstOrNull { it.id == target.id }
+                ?: audioManager.availableCommunicationDevices.firstOrNull { info ->
+                    when (target.type) {
+                        OutputRouteType.SPEAKER -> info.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        OutputRouteType.WIRED_HEADSET ->
+                            info.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            info.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            info.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        OutputRouteType.BLUETOOTH ->
+                            info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            info.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        OutputRouteType.DEFAULT -> false
+                    }
+                }
+            if (match != null) audioManager.setCommunicationDevice(match) else false
+        } else {
+            @Suppress("DEPRECATION")
+            when (target.type) {
+                OutputRouteType.SPEAKER -> {
+                    audioManager.stopBluetoothSco()
+                    audioManager.isBluetoothScoOn = false
+                    audioManager.isSpeakerphoneOn = true
+                    true
+                }
+                OutputRouteType.BLUETOOTH -> {
+                    audioManager.isSpeakerphoneOn = false
+                    audioManager.startBluetoothSco()
+                    audioManager.isBluetoothScoOn = true
+                    true
+                }
+                OutputRouteType.WIRED_HEADSET, OutputRouteType.DEFAULT -> {
+                    audioManager.stopBluetoothSco()
+                    audioManager.isBluetoothScoOn = false
+                    audioManager.isSpeakerphoneOn = false
+                    true
+                }
+            }
+        }
+    }
+
+    fun clearRoute() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.clearCommunicationDevice()
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.stopBluetoothSco()
+            @Suppress("DEPRECATION")
+            audioManager.isBluetoothScoOn = false
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = false
+        }
+        audioManager.mode = AudioManager.MODE_NORMAL
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/studiomobile/storage/RecordingOutputManager.kt',
+    name: 'RecordingOutputManager.kt',
+    language: 'kotlin',
+    summary:
+      'Enregistrement natif dans Vidéos (Movies/StudioMobile via MediaStore) et changement de dossier via SAF (OpenDocumentTree).',
+    content: `package com.studiomobile.storage
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.documentfile.provider.DocumentFile
+import java.io.OutputStream
+
+/**
+ * Enregistre directement dans le dossier Vidéos de l'appareil (Movies/StudioMobile)
+ * comme OBS Studio, ou dans un dossier personnalisé choisi via SAF (OpenDocumentTree).
+ */
+class RecordingOutputManager(private val context: Context) {
+    private val prefs = context.getSharedPreferences("studio_output", Context.MODE_PRIVATE)
+
+    fun saveCustomFolderUri(treeUri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        context.contentResolver.takePersistableUriPermission(treeUri, flags)
+        prefs.edit().putString(KEY_TREE_URI, treeUri.toString()).apply()
+    }
+
+    fun clearCustomFolder() {
+        prefs.edit().remove(KEY_TREE_URI).apply()
+    }
+
+    fun getCustomFolderUri(): Uri? {
+        val raw = prefs.getString(KEY_TREE_URI, null) ?: return null
+        return Uri.parse(raw)
+    }
+
+    fun openVideoOutput(filename: String, mimeType: String = "video/mp4"): Pair<Uri, OutputStream>? {
+        val customTree = getCustomFolderUri()
+        if (customTree != null) {
+            val dir = DocumentFile.fromTreeUri(context, customTree)
+            val doc = dir?.createFile(mimeType, filename)
+            if (doc != null) {
+                val stream = context.contentResolver.openOutputStream(doc.uri) ?: return null
+                return doc.uri to stream
+            }
+        }
+
+        // Dossier par défaut : Vidéos / Movies/StudioMobile (visible immédiatement dans Galerie)
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "\${Environment.DIRECTORY_MOVIES}/StudioMobile")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = context.contentResolver.insert(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            values
+        ) ?: return null
+        val stream = context.contentResolver.openOutputStream(uri) ?: return null
+        return uri to stream
+    }
+
+    fun finalizeVideo(uri: Uri) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.authority == MediaStore.AUTHORITY) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.IS_PENDING, 0)
+            }
+            context.contentResolver.update(uri, values, null, null)
+        }
+    }
+
+    companion object {
+        private const val KEY_TREE_URI = "custom_output_tree_uri"
+    }
+}
+`,
+  },
 ];
 
 export const ANDROID_LIMITATIONS = [
@@ -1220,6 +1436,11 @@ export const ANDROID_LIMITATIONS = [
     feature: 'Son interne du téléphone',
     constraint: 'Impossible avant Android 10 (API 29) et bloqué par les apps DRM ou refusant la capture.',
     alternative: 'API open source AudioPlaybackCapture (Android 10+) avec indication claire lorsqu’une application bloque le son.',
+  },
+  {
+    feature: 'Sortie haut-parleur / casque filaire / Bluetooth',
+    constraint: 'Les navigateurs mobiles bloquent souvent setSinkId pour choisir manuellement le périphérique.',
+    alternative: 'AudioOutputRouter.kt utilise directement AudioManager.setCommunicationDevice (Android 12+) avec repli API 26+.',
   },
   {
     feature: 'Streaming RTMP / SRT / WHIP (Étape 6)',

@@ -44,12 +44,14 @@ export interface AudioMetrics {
   peakHoldNormalized: number;
 }
 
+export type AssetStorageState = 'local' | 'synced' | 'cloud_only';
+
 export interface RecordedAsset {
   id: string;
   kind: 'video' | 'image';
   filename: string;
   url: string;
-  blob: Blob;
+  blob: Blob | null;
   sizeBytes: number;
   durationSec: number;
   width: number;
@@ -59,11 +61,14 @@ export interface RecordedAsset {
   formatLabel: string;
   createdAt: Date;
   thumbnailUrl: string | null;
+  notes?: string;
+  storageState?: AssetStorageState;
 }
 
 export interface StudioDeviceList {
   videoInputs: MediaDeviceInfo[];
   audioInputs: MediaDeviceInfo[];
+  audioOutputs: MediaDeviceInfo[];
 }
 
 export interface AndroidSourceFile {

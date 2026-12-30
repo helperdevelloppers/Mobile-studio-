@@ -1,6 +1,6 @@
 {
   "name": "Studio Mobile",
   "description": "Studio de production vidéo mobile équivalent d'OBS Studio — Étape 1 : Base (aperçu caméra avant/arrière, micro, composition WebGL/OpenGL, encodage matériel et enregistrement MP4).",
-  "requestFramePermissions": ["camera", "microphone"],
+  "requestFramePermissions": ["camera", "microphone", "display-capture"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

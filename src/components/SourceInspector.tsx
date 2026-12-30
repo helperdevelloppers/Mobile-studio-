@@ -49,7 +49,11 @@ interface SourceInspectorProps {
   onRefreshDevices: () => void;
   onStartCameraSource: (source: StudioSource) => void;
   onStopCameraSource: (sourceId: string) => void;
-  onStartScreenCapture: (source: StudioSource, audioOnly: boolean) => void;
+  onStartScreenCapture: (
+    source: StudioSource,
+    audioOnly: boolean,
+    preferredSurface?: 'monitor' | 'window' | 'browser'
+  ) => void;
   onLoadImageFile: (sourceId: string, file: File) => void;
   onLoadSlideshowFiles: (sourceId: string, files: File[]) => void;
   onSlideshowStep: (sourceId: string, delta: number) => void;
@@ -493,18 +497,41 @@ export function SourceInspector({
 
       {source.type === 'screen' && (
         <div className="space-y-3 border-t border-[#252b38] pt-4">
-          <button
-            type="button"
-            onClick={() => onStartScreenCapture(source, false)}
-            className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-[#3b82f6] px-3 text-xs font-semibold text-white hover:bg-[#2563eb]"
-          >
-            <MonitorUp className="h-4 w-4" />
-            <span>Démarrer la capture d’écran</span>
-          </button>
+          <p className="text-[11px] leading-relaxed text-[#9aa5b8]">
+            Choisissez le type de capture à ouvrir (le navigateur vous demandera ensuite la fenêtre,
+            l’écran ou l’onglet exact). Sur Android natif :{' '}
+            <span className="font-mono">MediaProjection</span>.
+          </p>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={() => onStartScreenCapture(source, false, 'monitor')}
+              className="inline-flex min-h-[42px] flex-col items-center justify-center gap-1 rounded-lg bg-[#7c3aed] px-2 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#6d28d9]"
+            >
+              <MonitorUp className="h-3.5 w-3.5" />
+              <span>Écran</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onStartScreenCapture(source, false, 'window')}
+              className="inline-flex min-h-[42px] flex-col items-center justify-center gap-1 rounded-lg bg-[#7c3aed] px-2 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#6d28d9]"
+            >
+              <MonitorUp className="h-3.5 w-3.5" />
+              <span>Fenêtre</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onStartScreenCapture(source, false, 'browser')}
+              className="inline-flex min-h-[42px] flex-col items-center justify-center gap-1 rounded-lg bg-[#232336] px-2 py-1.5 text-[11px] font-semibold text-[#e8edf5] ring-1 ring-[#353550] transition-colors hover:bg-[#32324d]"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>Onglet</span>
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => onStopCameraSource(source.id)}
-            className="min-h-[36px] w-full rounded-lg bg-[#1c212b] text-xs font-medium text-[#e8edf5]"
+            className="min-h-[36px] w-full rounded-lg bg-[#1c212b] text-xs font-medium text-[#e8edf5] hover:bg-[#252b38]"
           >
             Arrêter la capture
           </button>
@@ -520,8 +547,8 @@ export function SourceInspector({
           </p>
           <button
             type="button"
-            onClick={() => onStartScreenCapture(source, true)}
-            className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-[#3b82f6] px-3 text-xs font-semibold text-white hover:bg-[#2563eb]"
+            onClick={() => onStartScreenCapture(source, true, 'browser')}
+            className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-[#7c3aed] px-3 text-xs font-semibold text-white hover:bg-[#6d28d9]"
           >
             <Volume2 className="h-4 w-4" />
             <span>Capturer le son d’un onglet</span>
@@ -694,8 +721,8 @@ export function SourceInspector({
               </p>
               <button
                 type="button"
-                onClick={() => onStartScreenCapture(source, false)}
-                className="inline-flex min-h-[38px] w-full items-center justify-center gap-2 rounded-lg bg-[#3b82f6] px-3 text-xs font-semibold text-white"
+                onClick={() => onStartScreenCapture(source, false, 'browser')}
+                className="inline-flex min-h-[38px] w-full items-center justify-center gap-2 rounded-lg bg-[#7c3aed] px-3 text-xs font-semibold text-white hover:bg-[#6d28d9]"
               >
                 <Globe className="h-3.5 w-3.5" />
                 <span>Sélectionner un onglet web</span>

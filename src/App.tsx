@@ -11,18 +11,67 @@ import {
   buildRecordingFilename,
   detectSupportedCodecs,
   formatDuration,
+  getWebmFallbackCodec,
+  probeVideoBlob,
 } from './engine/codecSupport';
+import {
+  clearOutputFolder,
+  getSavedOutputFolder,
+  isDirectoryPickerSupported,
+  loadAutoSavePreference,
+  pickOutputFolder,
+  saveAutoSavePreference,
+  saveBlobToDevice,
+  type OutputFolderInfo,
+} from './engine/outputFolderService';
 import { MediaSourceRegistry } from './engine/MediaSourceRegistry';
 import { SceneCompositor } from './engine/SceneCompositor';
 import { loadSceneCollections, saveSceneCollections } from './engine/sceneStorage';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { auth, signInWithGoogle, signOutAccount } from './firebase';
+import {
+  appendCloudChangeLog,
+  buildWorkspaceBackupJson,
+  deleteCloudChangeLogEntry,
+  deleteCloudCollection,
+  deleteCloudRecordingMeta,
+  ensureUserProfile,
+  loadCloudSnapshot,
+  loadLocalChangeLog,
+  loadLocalStudioSettings,
+  parseWorkspaceBackupJson,
+  sanitizeStreamProfile,
+  saveCloudCollection,
+  saveCloudRecordingMeta,
+  saveCloudStudioSettings,
+  saveLocalChangeLog,
+  saveLocalStudioSettings,
+  updateCloudRecordingMeta,
+  type ChangeLogCategory,
+  type ChangeLogEntry,
+  type PersistedStudioSettings,
+} from './engine/cloudDataService';
+import {
+  deleteLocalAsset,
+  loadAllLocalAssets,
+  saveLocalAsset,
+  updateLocalAssetMeta,
+} from './engine/localMediaDb';
 import { AddSourceModal } from './components/AddSourceModal';
 import { AndroidProjectView } from './components/AndroidProjectView';
 import { AudioMixerView } from './components/AudioMixerView';
+import { CloudDataModal, type CloudSyncState } from './components/CloudDataModal';
+import { HeaderMenu } from './components/HeaderMenu';
+import { HotkeysModal } from './components/HotkeysModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { RecordingsView } from './components/RecordingsView';
+import { StatsDock } from './components/StatsDock';
 import { StreamingView } from './components/StreamingView';
-import { StudioSidebar } from './components/StudioSidebar';
 import { StudioWorkspace, type InspectorTab } from './components/StudioWorkspace';
+import {
+  ReplayBufferEngine,
+  type ReplayBufferStatus,
+} from './engine/ReplayBufferEngine';
 import { StreamEngine } from './engine/StreamEngine';
 import {
   createDefaultTrackSettings,
@@ -92,7 +141,29 @@ function formatMediaError(err: unknown, fallback: string): string {
   return fallback;
 }
 
+const PREVIEW_STAGING_ID = '__preview_staging__';
+
+function cloneSceneForStaging(scene: SceneItem): SceneItem {
+  return {
+    id: PREVIEW_STAGING_ID,
+    name: scene.name,
+    sources: scene.sources.map((src) => ({
+      ...src,
+      transform: { ...src.transform },
+      videoFilters: src.videoFilters
+        ? (JSON.parse(JSON.stringify(src.videoFilters)) as typeof src.videoFilters)
+        : undefined,
+    })),
+  };
+}
+
 export default function App() {
+  const initialLocalSettingsRef = useRef<Partial<PersistedStudioSettings> | null>(null);
+  if (initialLocalSettingsRef.current === null) {
+    initialLocalSettingsRef.current = loadLocalStudioSettings();
+  }
+  const initSettings = initialLocalSettingsRef.current;
+
   const initialCollectionsRef = useRef<SceneCollection[] | null>(null);
   if (initialCollectionsRef.current === null) {
     initialCollectionsRef.current = loadSceneCollections();
@@ -100,30 +171,54 @@ export default function App() {
   const initCols = initialCollectionsRef.current;
   const [activeTab, setActiveTab] = useState<AppTab>('studio');
   const [collections, setCollections] = useState<SceneCollection[]>(initCols);
-  const [activeCollectionId, setActiveCollectionId] = useState<string>(initCols[0].id);
-  const [studioMode, setStudioMode] = useState<StudioMode>('studio');
+  const [activeCollectionId, setActiveCollectionId] = useState<string>(() => {
+    const preferred = initSettings?.activeCollectionId;
+    return initCols.some((c) => c.id === preferred) ? (preferred as string) : initCols[0].id;
+  });
+  const [studioMode, setStudioMode] = useState<StudioMode>(
+    () => initSettings?.studioMode ?? 'studio'
+  );
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('sources');
   const [batteryInfo, setBatteryInfo] = useState<{ level: number; charging: boolean } | null>(null);
-  const [streamConfig, setStreamConfig] = useState<StreamConfig>(INITIAL_STREAM_CONFIG);
+  const [streamConfig, setStreamConfig] = useState<StreamConfig>(() => ({
+    ...INITIAL_STREAM_CONFIG,
+    ...(initSettings?.streamProfile ?? {}),
+  }));
   const [streamState, setStreamState] = useState<StreamRuntimeState>(INITIAL_STREAM_STATE);
   const [previewSceneId, setPreviewSceneId] = useState<string>(
     () => initCols[0].scenes[1]?.id ?? initCols[0].activeSceneId
   );
-  const [transitionConfig, setTransitionConfig] = useState<TransitionConfig>(
-    DEFAULT_TRANSITION_CONFIG
-  );
+  const [previewDraft, setPreviewDraft] = useState<SceneItem | null>(() => {
+    const initialPvw =
+      initCols[0].scenes.find((s) => s.id === (initCols[0].scenes[1]?.id ?? initCols[0].activeSceneId)) ??
+      initCols[0].scenes[0];
+    return initialPvw ? cloneSceneForStaging(initialPvw) : null;
+  });
+  const [previewDirty, setPreviewDirty] = useState(false);
+  const [transitionConfig, setTransitionConfig] = useState<TransitionConfig>(() => ({
+    ...DEFAULT_TRANSITION_CONFIG,
+    ...(initSettings?.transitionConfig ?? {}),
+  }));
   const [hasCustomStinger, setHasCustomStinger] = useState(false);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
 
   const [showTestCard, setShowTestCard] = useState(false);
-  const [showGuides, setShowGuides] = useState(false);
-  const [orientation, setOrientation] = useState<VideoOrientation>('landscape');
-  const [resolution, setResolution] = useState<ResolutionPreset>('720p');
-  const [fpsPreset, setFpsPreset] = useState<FrameRatePreset>(30);
+  const [showGuides, setShowGuides] = useState(() => initSettings?.showGuides ?? false);
+  const [orientation, setOrientation] = useState<VideoOrientation>(
+    () => initSettings?.orientation ?? 'landscape'
+  );
+  const [resolution, setResolution] = useState<ResolutionPreset>(
+    () => initSettings?.resolution ?? '720p'
+  );
+  const [fpsPreset, setFpsPreset] = useState<FrameRatePreset>(
+    () => initSettings?.fpsPreset ?? 30
+  );
   const [measuredFps, setMeasuredFps] = useState(0);
-  const [bitrate, setBitrate] = useState<BitratePreset>(4500000);
+  const [bitrate, setBitrate] = useState<BitratePreset>(
+    () => initSettings?.bitrate ?? 4500000
+  );
 
   const supportedCodecs = useMemo(() => detectSupportedCodecs(), []);
   const [selectedMimeType, setSelectedMimeType] = useState<string>(
@@ -133,8 +228,17 @@ export default function App() {
   const [devices, setDevices] = useState<StudioDeviceList>({
     videoInputs: [],
     audioInputs: [],
+    audioOutputs: [],
   });
   const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState('');
+  const [selectedAudioOutputId, setSelectedAudioOutputId] = useState(
+    () => initSettings?.selectedAudioOutputId ?? ''
+  );
+  const [masterMonitorEnabled, setMasterMonitorEnabled] = useState(
+    () => initSettings?.masterMonitorEnabled ?? false
+  );
+  const [audioOutputError, setAudioOutputError] = useState<string | null>(null);
+  const audioRoutingCaps = useMemo(() => AudioCaptureEngine.isOutputRoutingSupported(), []);
   const [micActive, setMicActive] = useState(false);
   const [audioMuted, setAudioMuted] = useState(false);
   const [audioGain, setAudioGain] = useState(1.0);
@@ -145,29 +249,86 @@ export default function App() {
   >({});
   const [audioTracksSettings, setAudioTracksSettings] = useState<
     Record<string, AudioTrackSettings>
-  >({
-    mic: createDefaultTrackSettings('mic', 'Microphone'),
-  });
+  >(() =>
+    initSettings?.audioTracksSettings && Object.keys(initSettings.audioTracksSettings).length > 0
+      ? initSettings.audioTracksSettings
+      : { mic: createDefaultTrackSettings('mic', 'Microphone') }
+  );
   const [audioSampleRate, setAudioSampleRate] = useState<number | null>(null);
   const [glRendererName, setGlRendererName] = useState('WebGL 1.0');
 
   const [isRecording, setIsRecording] = useState(false);
+  const [isRecordingPaused, setIsRecordingPaused] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [recordedBytes, setRecordedBytes] = useState(0);
   const [recordingError, setRecordingError] = useState<string | null>(null);
   const [snapshotFeedback, setSnapshotFeedback] = useState<string | null>(null);
   const [recordedAssets, setRecordedAssets] = useState<RecordedAsset[]>([]);
 
+  // OBS Extra Tools: Replay Buffer, Stats Dock, Hotkeys
+  const [replayWindowSec, setReplayWindowSec] = useState(
+    () => initSettings?.replayWindowSec ?? 30
+  );
+  const [replayStatus, setReplayStatus] = useState<ReplayBufferStatus>({
+    active: false,
+    windowSec: initSettings?.replayWindowSec ?? 30,
+    bufferedSec: 0,
+    bufferedBytes: 0,
+    error: null,
+  });
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [hotkeysOpen, setHotkeysOpen] = useState(false);
+  const [hotkeysEnabled, setHotkeysEnabled] = useState(
+    () => initSettings?.hotkeysEnabled ?? true
+  );
+
+  // Cloud & Local Data Persistence State
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('local');
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number | null>(null);
+  const [changelog, setChangelog] = useState<ChangeLogEntry[]>(() => loadLocalChangeLog());
+  const cloudHydratedUidRef = useRef<string | null>(null);
+  const lastSavedSettingsHashRef = useRef<string>('');
+  const lastSavedCollectionsHashRef = useRef<Record<string, string>>({});
+
+  // Device Output Folder (OBS-style direct save to Videos / custom directory)
+  const folderPickerSupported = useMemo(() => isDirectoryPickerSupported(), []);
+  const [autoSaveToDevice, setAutoSaveToDevice] = useState<boolean>(() =>
+    loadAutoSavePreference()
+  );
+  const autoSaveToDeviceRef = useRef(autoSaveToDevice);
+  useEffect(() => {
+    autoSaveToDeviceRef.current = autoSaveToDevice;
+  }, [autoSaveToDevice]);
+  const [outputFolder, setOutputFolder] = useState<OutputFolderInfo | null>(null);
+  const [folderFeedback, setFolderFeedback] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    void getSavedOutputFolder().then((info) => {
+      if (active && info) setOutputFolder(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const registryRef = useRef<MediaSourceRegistry>(new MediaSourceRegistry());
   const compositorRef = useRef<SceneCompositor | null>(null);
   const audioEngineRef = useRef<AudioCaptureEngine | null>(null);
   const streamEngineRef = useRef<StreamEngine>(new StreamEngine());
+  const replayEngineRef = useRef<ReplayBufferEngine>(new ReplayBufferEngine());
   const streamVideoTrackStreamRef = useRef<MediaStream | null>(null);
+  const streamCaptureReleaseRef = useRef<(() => void) | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordStartTimeRef = useRef(0);
+  const recordPausedAtRef = useRef<number | null>(null);
+  const recordPausedTotalMsRef = useRef(0);
   const recordTimerRef = useRef<number | null>(null);
   const recordThumbnailRef = useRef<string | null>(null);
   const meterRafRef = useRef<number | null>(null);
@@ -234,7 +395,7 @@ export default function App() {
     [activeCollection]
   );
 
-  const previewScene = useMemo(
+  const basePreviewScene = useMemo(
     () =>
       activeCollection.scenes.find((s) => s.id === previewSceneId) ??
       activeCollection.scenes.find((s) => s.id !== programScene.id) ??
@@ -242,27 +403,344 @@ export default function App() {
     [activeCollection.scenes, previewSceneId, programScene]
   );
 
-  // In Studio Mode edits apply safely to Preview (off-air); otherwise to Program
-  const activeScene = studioMode === 'studio' ? previewScene : programScene;
+  // In Studio Mode, Preview is an isolated staged working copy so edits NEVER leak onto Program until Cut/Transition
+  const previewScene =
+    studioMode === 'studio' && previewDraft ? previewDraft : basePreviewScene;
 
+  const activeScene = studioMode === 'studio' ? previewScene : programScene;
+  const canTransition =
+    studioMode === 'studio' && (previewDirty || basePreviewScene.id !== programScene.id);
+
+  const previewDraftRef = useRef(previewDraft);
+  const previewSceneIdRef = useRef(basePreviewScene.id);
+  const collectionsRef = useRef(collections);
+  const activeCollectionIdRef = useRef(activeCollectionId);
   const swapPreviewRef = useRef(transitionConfig.swapPreviewAfterTransition);
+  useEffect(() => {
+    previewDraftRef.current = previewDraft;
+  }, [previewDraft]);
+  useEffect(() => {
+    previewSceneIdRef.current = basePreviewScene.id;
+  }, [basePreviewScene.id]);
+  useEffect(() => {
+    collectionsRef.current = collections;
+  }, [collections]);
+  useEffect(() => {
+    activeCollectionIdRef.current = activeCollectionId;
+  }, [activeCollectionId]);
   useEffect(() => {
     swapPreviewRef.current = transitionConfig.swapPreviewAfterTransition;
   }, [transitionConfig.swapPreviewAfterTransition]);
+
+  // Keep clean (un-edited) staging draft synchronized with basePreviewScene
+  useEffect(() => {
+    if (studioMode !== 'studio') return;
+    if (previewDirty) return;
+    setPreviewDraft(cloneSceneForStaging(basePreviewScene));
+  }, [studioMode, basePreviewScene, previewDirty]);
 
   const { width: outputWidth, height: outputHeight } = useMemo(
     () => getOutputDimensions(resolution, orientation),
     [resolution, orientation]
   );
 
-  // Persist collections to localStorage
+  // Build persisted studio settings payload (NEVER includes streamKey or whipToken)
+  const persistedSettings = useMemo<PersistedStudioSettings>(
+    () => ({
+      activeCollectionId,
+      studioMode,
+      orientation,
+      resolution,
+      fpsPreset,
+      bitrate,
+      showGuides,
+      replayWindowSec,
+      hotkeysEnabled,
+      selectedAudioOutputId,
+      masterMonitorEnabled,
+      transitionConfig,
+      audioTracksSettings,
+      streamProfile: sanitizeStreamProfile(streamConfig),
+    }),
+    [
+      activeCollectionId,
+      studioMode,
+      orientation,
+      resolution,
+      fpsPreset,
+      bitrate,
+      showGuides,
+      replayWindowSec,
+      hotkeysEnabled,
+      selectedAudioOutputId,
+      masterMonitorEnabled,
+      transitionConfig,
+      audioTracksSettings,
+      streamConfig,
+    ]
+  );
+  const persistedSettingsRef = useRef(persistedSettings);
+  useEffect(() => {
+    persistedSettingsRef.current = persistedSettings;
+  }, [persistedSettings]);
+
+  const recordChange = useCallback(
+    (category: ChangeLogCategory, action: string, summary: string) => {
+      const localEntry: ChangeLogEntry = {
+        id: generateId('log'),
+        category,
+        action,
+        summary,
+        createdAtMs: Date.now(),
+      };
+      setChangelog((prev) => {
+        const next = [localEntry, ...prev].slice(0, 40);
+        saveLocalChangeLog(next);
+        return next;
+      });
+      if (firebaseUser?.uid && firebaseUser.emailVerified) {
+        void appendCloudChangeLog(firebaseUser.uid, { category, action, summary }).catch(() => {
+          // Non-blocking audit log error
+        });
+      }
+    },
+    [firebaseUser]
+  );
+
+  const mergeCloudRecordings = useCallback(
+    (
+      localList: RecordedAsset[],
+      cloudMeta: Omit<RecordedAsset, 'url' | 'blob' | 'thumbnailUrl'>[]
+    ): RecordedAsset[] => {
+      const cloudMap = new Map(cloudMeta.map((m) => [m.id, m]));
+      const merged: RecordedAsset[] = localList.map((asset) => {
+        const match = cloudMap.get(asset.id);
+        if (!match) return asset;
+        cloudMap.delete(asset.id);
+        return {
+          ...asset,
+          notes: asset.notes || match.notes || '',
+          storageState: 'synced',
+        };
+      });
+      cloudMap.forEach((meta) => {
+        merged.push({
+          ...meta,
+          url: '',
+          blob: null,
+          thumbnailUrl: null,
+          storageState: 'cloud_only',
+        });
+      });
+      return merged.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    },
+    []
+  );
+
+  const applyCloudSnapshot = useCallback(
+    (snapshot: Awaited<ReturnType<typeof loadCloudSnapshot>>) => {
+      if (snapshot.collections.length > 0) {
+        setCollections(snapshot.collections);
+        const hashes: Record<string, string> = {};
+        snapshot.collections.forEach((c) => {
+          hashes[c.id] = JSON.stringify(c);
+        });
+        lastSavedCollectionsHashRef.current = hashes;
+        const targetColId =
+          snapshot.settings?.activeCollectionId &&
+          snapshot.collections.some((c) => c.id === snapshot.settings?.activeCollectionId)
+            ? snapshot.settings.activeCollectionId
+            : snapshot.collections[0].id;
+        setActiveCollectionId(targetColId);
+        const col = snapshot.collections.find((c) => c.id === targetColId) ?? snapshot.collections[0];
+        setPreviewSceneId(col.scenes[1]?.id ?? col.activeSceneId);
+        setPreviewDraft(null);
+        setPreviewDirty(false);
+      }
+
+      if (snapshot.settings) {
+        const s = snapshot.settings;
+        setStudioMode(s.studioMode);
+        setOrientation(s.orientation);
+        setResolution(s.resolution);
+        setFpsPreset(s.fpsPreset);
+        setBitrate(s.bitrate);
+        setShowGuides(s.showGuides);
+        setReplayWindowSec(s.replayWindowSec);
+        setHotkeysEnabled(s.hotkeysEnabled);
+        setSelectedAudioOutputId(s.selectedAudioOutputId ?? '');
+        setMasterMonitorEnabled(Boolean(s.masterMonitorEnabled));
+        if (s.transitionConfig) {
+          setTransitionConfig((prev) => ({ ...prev, ...s.transitionConfig }));
+        }
+        if (s.audioTracksSettings && Object.keys(s.audioTracksSettings).length > 0) {
+          setAudioTracksSettings(s.audioTracksSettings);
+        }
+        if (s.streamProfile) {
+          setStreamConfig((prev) => ({ ...prev, ...s.streamProfile }));
+        }
+        lastSavedSettingsHashRef.current = JSON.stringify(s);
+      }
+
+      setRecordedAssets((prev) => {
+        const localOnly = prev.filter((a) => Boolean(a.blob) || Boolean(a.url));
+        return mergeCloudRecordings(localOnly, snapshot.recordingsMeta);
+      });
+
+      if (snapshot.changelog.length > 0) {
+        setChangelog(snapshot.changelog);
+        saveLocalChangeLog(snapshot.changelog);
+      }
+    },
+    [mergeCloudRecordings]
+  );
+
+  // Hydrate local recordings from IndexedDB on mount
+  useEffect(() => {
+    let active = true;
+    loadAllLocalAssets().then((localAssets) => {
+      if (!active || localAssets.length === 0) return;
+      setRecordedAssets((prev) => {
+        const existingIds = new Set(prev.map((a) => a.id));
+        const additions = localAssets.filter((a) => !existingIds.has(a.id));
+        const cloudOnly = prev.filter((a) => !a.url && !a.blob);
+        const byId = new Map(cloudOnly.map((c) => [c.id, c]));
+        const hydrated = additions.map((a) => {
+          const match = byId.get(a.id);
+          if (match) {
+            return {
+              ...a,
+              notes: a.notes || match.notes || '',
+              storageState: 'synced' as const,
+            };
+          }
+          return a;
+        });
+        const remainingCloud = cloudOnly.filter((c) => !additions.some((a) => a.id === c.id));
+        const existingLocal = prev.filter((a) => Boolean(a.url));
+        return [...existingLocal, ...hydrated, ...remainingCloud].sort(
+          (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
+        );
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist collections & settings to localStorage immediately
   useEffect(() => {
     saveSceneCollections(collections);
   }, [collections]);
 
   useEffect(() => {
+    saveLocalStudioSettings(persistedSettings);
+  }, [persistedSettings]);
+
+  useEffect(() => {
+    saveLocalChangeLog(changelog);
+  }, [changelog]);
+
+  useEffect(() => {
     assetsRef.current = recordedAssets;
   }, [recordedAssets]);
+
+  // Listen to Firebase Auth state & auto-hydrate cloud data
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        cloudHydratedUidRef.current = null;
+        setCloudSyncState('local');
+        setCloudSyncError(null);
+        return;
+      }
+      if (!user.emailVerified) {
+        setCloudSyncState('error');
+        setCloudSyncError('Adresse email non vérifiée pour la synchronisation.');
+        return;
+      }
+      if (cloudHydratedUidRef.current === user.uid) return;
+      setCloudSyncState('syncing');
+      setCloudSyncError(null);
+      try {
+        await ensureUserProfile(user);
+        const snap = await loadCloudSnapshot(user.uid);
+        cloudHydratedUidRef.current = user.uid;
+        if (snap.collections.length === 0 && !snap.settings) {
+          // First-time sign-in: upload current local workspace once
+          for (const col of collectionsRef.current) {
+            await saveCloudCollection(user.uid, col);
+            lastSavedCollectionsHashRef.current[col.id] = JSON.stringify(col);
+          }
+          await saveCloudStudioSettings(user.uid, persistedSettingsRef.current);
+          lastSavedSettingsHashRef.current = JSON.stringify(persistedSettingsRef.current);
+        } else {
+          applyCloudSnapshot(snap);
+        }
+        setLastSyncedAtMs(Date.now());
+        setCloudSyncState('synced');
+      } catch (err) {
+        setCloudSyncState('error');
+        setCloudSyncError(err instanceof Error ? err.message : 'Erreur de lecture Firestore.');
+      }
+    });
+    return unsub;
+  }, [applyCloudSnapshot]);
+
+  // Debounced Firestore sync for scene collections (avoids writes on every drag/keystroke)
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified) return;
+    if (cloudHydratedUidRef.current !== firebaseUser.uid) return;
+    const timer = window.setTimeout(() => {
+      const changed = collections.filter((col) => {
+        const hash = JSON.stringify(col);
+        return lastSavedCollectionsHashRef.current[col.id] !== hash;
+      });
+      if (changed.length === 0) return;
+      setCloudSyncState('syncing');
+      void Promise.all(
+        changed.map(async (col) => {
+          await saveCloudCollection(firebaseUser.uid, col);
+          lastSavedCollectionsHashRef.current[col.id] = JSON.stringify(col);
+        })
+      )
+        .then(() => {
+          setLastSyncedAtMs(Date.now());
+          setCloudSyncState('synced');
+          setCloudSyncError(null);
+        })
+        .catch((err) => {
+          setCloudSyncState('error');
+          setCloudSyncError(err instanceof Error ? err.message : 'Erreur sync collections.');
+        });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [collections, authReady, firebaseUser]);
+
+  // Debounced Firestore sync for studio settings, layout, transitions, audio & stream profile
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified) return;
+    if (cloudHydratedUidRef.current !== firebaseUser.uid) return;
+    const hash = JSON.stringify(persistedSettings);
+    if (hash === lastSavedSettingsHashRef.current) return;
+    const timer = window.setTimeout(() => {
+      setCloudSyncState('syncing');
+      void saveCloudStudioSettings(firebaseUser.uid, persistedSettings)
+        .then(() => {
+          lastSavedSettingsHashRef.current = hash;
+          setLastSyncedAtMs(Date.now());
+          setCloudSyncState('synced');
+          setCloudSyncError(null);
+        })
+        .catch((err) => {
+          setCloudSyncState('error');
+          setCloudSyncError(err instanceof Error ? err.message : 'Erreur sync réglages.');
+        });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [persistedSettings, authReady, firebaseUser]);
 
   const audioActive = micActive || testToneEnabled || (audioEngineRef.current?.getAuxCount() ?? 0) > 0;
 
@@ -281,11 +759,25 @@ export default function App() {
       setDevices({
         videoInputs: list.filter((d) => d.kind === 'videoinput'),
         audioInputs: list.filter((d) => d.kind === 'audioinput'),
+        audioOutputs: list.filter(
+          (d) => d.kind === 'audiooutput' && d.deviceId !== 'default' && d.deviceId !== 'communications'
+        ),
       });
     } catch {
       // Ignore enumeration errors
     }
   }, []);
+
+  // Refresh device lists automatically when a wired headset or Bluetooth audio device connects/disconnects
+  useEffect(() => {
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onChange = () => void refreshDevices();
+    md.addEventListener('devicechange', onChange);
+    return () => {
+      md.removeEventListener('devicechange', onChange);
+    };
+  }, [refreshDevices]);
 
   // Initialize WebGL SceneCompositor once
   useEffect(() => {
@@ -309,6 +801,80 @@ export default function App() {
             setRecordingError('Le contexte WebGL a été interrompu par le navigateur.');
           },
           onTransitionComplete: (toSceneId, fromSceneId) => {
+            if (toSceneId === PREVIEW_STAGING_ID && previewDraftRef.current) {
+              const draft = previewDraftRef.current;
+              const targetId = previewSceneIdRef.current;
+              const colId = activeCollectionIdRef.current;
+              const prevCols = collectionsRef.current;
+
+              // Commit staged Preview edits into the target scene and make it live Program
+              const nextCols = prevCols.map((col) => {
+                if (col.id !== colId) return col;
+                return {
+                  ...col,
+                  activeSceneId: targetId,
+                  updatedAt: Date.now(),
+                  scenes: col.scenes.map((scn) =>
+                    scn.id === targetId
+                      ? {
+                          ...scn,
+                          sources: draft.sources.map((src) => ({
+                            ...src,
+                            transform: { ...src.transform },
+                            videoFilters: src.videoFilters
+                              ? (JSON.parse(JSON.stringify(src.videoFilters)) as typeof src.videoFilters)
+                              : undefined,
+                          })),
+                        }
+                      : scn
+                  ),
+                };
+              });
+
+              // Sync committed audio volume/mute settings to live AudioCaptureEngine
+              for (const src of draft.sources) {
+                if (src.volume !== undefined || src.muted !== undefined) {
+                  audioEngineRef.current?.updateAuxGain(
+                    src.id,
+                    src.volume ?? 1,
+                    src.muted ?? false
+                  );
+                }
+              }
+
+              // Dispose source runtimes that were deleted in Preview and are no longer referenced in ANY scene
+              const liveSourceIds = new Set<string>();
+              nextCols.forEach((col) =>
+                col.scenes.forEach((scn) =>
+                  scn.sources.forEach((src) => liveSourceIds.add(src.id))
+                )
+              );
+              const oldCol = prevCols.find((c) => c.id === colId);
+              oldCol?.scenes
+                .find((s) => s.id === targetId)
+                ?.sources.forEach((src) => {
+                  if (!liveSourceIds.has(src.id)) {
+                    registryRef.current.disposeSource(src.id);
+                    audioEngineRef.current?.detachAux(src.id);
+                    compositorRef.current?.clearSourceLut(src.id);
+                    compositorRef.current?.clearSourceMask(src.id);
+                    compositorRef.current?.clearSourceDelayBuffer(src.id);
+                  }
+                });
+
+              setCollections(nextCols);
+
+              // Load next Preview scene (classic OBS swap when transitioning between two different scenes)
+              const updatedCol = nextCols.find((c) => c.id === colId);
+              const nextPreviewId =
+                targetId !== fromSceneId && swapPreviewRef.current ? fromSceneId : targetId;
+              const nextPreviewScene = updatedCol?.scenes.find((s) => s.id === nextPreviewId);
+              setPreviewSceneId(nextPreviewId);
+              setPreviewDirty(false);
+              setPreviewDraft(nextPreviewScene ? cloneSceneForStaging(nextPreviewScene) : null);
+              return;
+            }
+
             setCollections((prev) =>
               prev.map((col) =>
                 col.scenes.some((s) => s.id === toSceneId)
@@ -318,6 +884,7 @@ export default function App() {
             );
             if (swapPreviewRef.current) {
               setPreviewSceneId(fromSceneId);
+              setPreviewDirty(false);
             }
           },
         }
@@ -341,6 +908,7 @@ export default function App() {
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         recorderRef.current.stop();
       }
+      replayEngineRef.current.stop();
       void streamEngineRef.current.stop(true);
       streamVideoTrackStreamRef.current?.getTracks().forEach((t) => t.stop());
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -349,7 +917,9 @@ export default function App() {
       compositorRef.current = null;
       audioEngineRef.current?.dispose();
       audioEngineRef.current = null;
-      assetsRef.current.forEach((asset) => URL.revokeObjectURL(asset.url));
+      assetsRef.current.forEach((asset) => {
+        if (asset.url) URL.revokeObjectURL(asset.url);
+      });
     };
     // Mount once
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -361,17 +931,21 @@ export default function App() {
     if (!compositor) return;
     compositor.resize(outputWidth, outputHeight);
     compositor.setTargetFps(fpsPreset);
+    const hasStaging = studioMode === 'studio' && previewDraft !== null;
     compositor.updateState({
-      scenes: activeCollection.scenes,
+      scenes: hasStaging
+        ? [...activeCollection.scenes, previewDraft]
+        : activeCollection.scenes,
       programSceneId: programScene.id,
-      previewSceneId: previewScene.id,
+      previewSceneId: hasStaging ? PREVIEW_STAGING_ID : basePreviewScene.id,
       showTestCard,
       studioMode,
     });
   }, [
     activeCollection.scenes,
     programScene.id,
-    previewScene.id,
+    basePreviewScene.id,
+    previewDraft,
     outputWidth,
     outputHeight,
     fpsPreset,
@@ -425,13 +999,21 @@ export default function App() {
 
   const mutateActiveScene = useCallback(
     (updater: (scene: SceneItem) => SceneItem) => {
-      const targetId = activeScene.id;
+      if (studioMode === 'studio') {
+        setPreviewDirty(true);
+        setPreviewDraft((prev) => {
+          const base = prev ?? cloneSceneForStaging(basePreviewScene);
+          return updater(base);
+        });
+        return;
+      }
+      const targetId = programScene.id;
       mutateActiveCollection((col) => ({
         ...col,
         scenes: col.scenes.map((scn) => (scn.id === targetId ? updater(scn) : scn)),
       }));
     },
-    [mutateActiveCollection, activeScene.id]
+    [studioMode, basePreviewScene, programScene.id, mutateActiveCollection]
   );
 
   // --- Collection Actions ---
@@ -440,8 +1022,12 @@ export default function App() {
     fresh.name = name;
     setCollections((prev) => [...prev, fresh]);
     setActiveCollectionId(fresh.id);
+    setPreviewSceneId(fresh.scenes[1]?.id ?? fresh.activeSceneId);
+    setPreviewDirty(false);
+    setPreviewDraft(null);
     setSelectedSourceId(null);
-  }, []);
+    recordChange('layout', 'create_collection', `Collection créée : ${name}`);
+  }, [recordChange]);
 
   const handleRenameCollection = useCallback((id: string, name: string) => {
     setCollections((prev) =>
@@ -502,10 +1088,15 @@ export default function App() {
           setActiveCollectionId(remaining[0].id);
           setSelectedSourceId(null);
         }
+        if (firebaseUser?.emailVerified) {
+          void deleteCloudCollection(firebaseUser.uid, id).catch(() => {});
+        }
+        delete lastSavedCollectionsHashRef.current[id];
+        recordChange('layout', 'delete_collection', `Collection supprimée : ${target?.name ?? id}`);
         return remaining;
       });
     },
-    [activeCollectionId]
+    [activeCollectionId, firebaseUser, recordChange]
   );
 
   // --- Scene Actions & Régie Transitions ---
@@ -522,26 +1113,47 @@ export default function App() {
           mutateActiveCollection((col) => ({ ...col, activeSceneId: sceneId }));
         }
       } else {
+        const picked = activeCollection.scenes.find((s) => s.id === sceneId);
         setPreviewSceneId(sceneId);
+        setPreviewDirty(false);
+        if (picked) {
+          setPreviewDraft(cloneSceneForStaging(picked));
+        }
       }
     },
-    [studioMode, programScene.id, transitionConfig, mutateActiveCollection]
+    [studioMode, programScene.id, activeCollection.scenes, transitionConfig, mutateActiveCollection]
   );
 
+  const handleSyncPreviewFromProgram = useCallback(() => {
+    setSelectedSourceId(null);
+    setPreviewSceneId(programScene.id);
+    setPreviewDirty(false);
+    setPreviewDraft(cloneSceneForStaging(programScene));
+  }, [programScene]);
+
+  const handleResetPreviewDraft = useCallback(() => {
+    setSelectedSourceId(null);
+    setPreviewDirty(false);
+    setPreviewDraft(cloneSceneForStaging(basePreviewScene));
+  }, [basePreviewScene]);
+
   const handleTriggerCut = useCallback(() => {
-    if (previewScene.id === programScene.id) return;
-    compositorRef.current?.startTransition(programScene.id, previewScene.id, {
+    if (!canTransition) return;
+    setShowTestCard(false);
+    const targetId = studioMode === 'studio' && previewDraft ? PREVIEW_STAGING_ID : basePreviewScene.id;
+    compositorRef.current?.startTransition(programScene.id, targetId, {
       ...transitionConfig,
       type: 'cut',
       durationMs: 0,
     });
-  }, [previewScene.id, programScene.id, transitionConfig]);
+  }, [canTransition, studioMode, previewDraft, basePreviewScene.id, programScene.id, transitionConfig]);
 
   const handleTriggerTransition = useCallback(() => {
-    if (previewScene.id === programScene.id) return;
+    if (!canTransition) return;
     setShowTestCard(false);
-    compositorRef.current?.startTransition(programScene.id, previewScene.id, transitionConfig);
-  }, [previewScene.id, programScene.id, transitionConfig]);
+    const targetId = studioMode === 'studio' && previewDraft ? PREVIEW_STAGING_ID : basePreviewScene.id;
+    compositorRef.current?.startTransition(programScene.id, targetId, transitionConfig);
+  }, [canTransition, studioMode, previewDraft, basePreviewScene.id, programScene.id, transitionConfig]);
 
   const handleTakeSceneDirect = useCallback(
     (sceneId: string) => {
@@ -721,13 +1333,15 @@ export default function App() {
         sources: scene.sources.map((s) => (s.id === sourceId ? { ...s, ...patch } : s)),
       }));
 
-      // Apply live audio/video properties immediately and keep Mixer in sync
+      // Apply live audio/video properties immediately ONLY when NOT overriding an on-air Program source from Preview
       const runtime = registryRef.current.get(sourceId);
+      const isLiveOnProgram = programScene.sources.some((s) => s.id === sourceId);
+      const deferLiveAudio = studioMode === 'studio' && isLiveOnProgram;
       if (patch.volume !== undefined || patch.muted !== undefined || patch.name !== undefined) {
         const src = activeScene.sources.find((s) => s.id === sourceId);
         const vol = patch.volume ?? src?.volume ?? 1;
         const muted = patch.muted ?? src?.muted ?? false;
-        if (patch.volume !== undefined || patch.muted !== undefined) {
+        if (!deferLiveAudio && (patch.volume !== undefined || patch.muted !== undefined)) {
           audioEngineRef.current?.updateAuxGain(sourceId, vol, muted);
         }
         setAudioTracksSettings((prev) => {
@@ -738,18 +1352,17 @@ export default function App() {
             [sourceId]: {
               ...existing,
               label: patch.name ?? existing.label,
-              volume: vol,
-              muted,
+              ...(deferLiveAudio ? {} : { volume: vol, muted }),
             },
           };
         });
       }
-      if (patch.loop !== undefined) {
+      if (!deferLiveAudio && patch.loop !== undefined) {
         if (runtime?.video) runtime.video.loop = patch.loop;
         if (runtime?.audio) runtime.audio.loop = patch.loop;
       }
     },
-    [mutateActiveScene, activeScene.sources]
+    [mutateActiveScene, activeScene.sources, programScene.sources, studioMode]
   );
 
   const handleUpdateTransform = useCallback(
@@ -805,11 +1418,17 @@ export default function App() {
 
   const handleDeleteSource = useCallback(
     (sourceId: string) => {
-      registryRef.current.disposeSource(sourceId);
-      audioEngineRef.current?.detachAux(sourceId);
-      compositorRef.current?.clearSourceLut(sourceId);
-      compositorRef.current?.clearSourceMask(sourceId);
-      compositorRef.current?.clearSourceDelayBuffer(sourceId);
+      // If deleting from staged Preview in Studio Mode, keep the live runtime alive if any saved scene still uses it
+      const stillReferencedInSavedScene = activeCollection.scenes.some((scn) =>
+        scn.sources.some((s) => s.id === sourceId)
+      );
+      if (studioMode !== 'studio' || !stillReferencedInSavedScene) {
+        registryRef.current.disposeSource(sourceId);
+        audioEngineRef.current?.detachAux(sourceId);
+        compositorRef.current?.clearSourceLut(sourceId);
+        compositorRef.current?.clearSourceMask(sourceId);
+        compositorRef.current?.clearSourceDelayBuffer(sourceId);
+      }
       mutateActiveScene((scene) => ({
         ...scene,
         sources: scene.sources
@@ -820,7 +1439,7 @@ export default function App() {
       }));
       if (selectedSourceId === sourceId) setSelectedSourceId(null);
     },
-    [mutateActiveScene, selectedSourceId]
+    [mutateActiveScene, selectedSourceId, studioMode, activeCollection.scenes]
   );
 
   const handleMoveSourceOrder = useCallback(
@@ -945,36 +1564,134 @@ export default function App() {
   );
 
   const handleStartScreenCapture = useCallback(
-    async (source: StudioSource, audioOnly: boolean) => {
+    async (
+      source: StudioSource,
+      audioOnly: boolean,
+      preferredSurface?: 'monitor' | 'window' | 'browser'
+    ) => {
       if (!navigator.mediaDevices?.getDisplayMedia) {
         handleUpdateSource(source.id, {
           runtimeError:
-            'La capture d’écran / son interne (getDisplayMedia) n’est pas disponible sur ce navigateur mobile. Utilisez l’application Android native (MediaProjection / AudioPlaybackCapture).',
+            'La capture d’écran / fenêtre (getDisplayMedia) n’est pas disponible sur ce navigateur mobile. Utilisez Chrome/Edge/Firefox sur ordinateur ou l’application Android native (MediaProjection / VirtualDisplay).',
+          runtimeStatus: null,
         });
         return;
       }
 
       handleUpdateSource(source.id, {
         runtimeError: null,
-        runtimeStatus: 'Sélection en cours…',
+        runtimeStatus:
+          preferredSurface === 'window'
+            ? 'Choix de la fenêtre…'
+            : preferredSurface === 'browser'
+              ? 'Choix de l’onglet…'
+              : 'Sélection de l’écran…',
       });
 
+      const buildVideoConstraints = (surface?: 'monitor' | 'window' | 'browser'): MediaTrackConstraints | boolean =>
+        surface
+          ? {
+              displaySurface: surface,
+              frameRate: { ideal: fpsPreset, max: 60 },
+            }
+          : {
+              frameRate: { ideal: fpsPreset, max: 60 },
+            };
+
+      const requestOptions: DisplayMediaStreamOptions & {
+        preferCurrentTab?: boolean;
+        selfBrowserSurface?: 'include' | 'exclude';
+        surfaceSwitching?: 'include' | 'exclude';
+      } = {
+        video: buildVideoConstraints(preferredSurface),
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+        selfBrowserSurface: 'exclude',
+        surfaceSwitching: 'include',
+      };
+
+      let stream: MediaStream;
       try {
-        const stream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: true,
-        });
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia(requestOptions);
+        } catch (firstErr) {
+          // If user cancelled or denied permission, do NOT re-prompt
+          if (
+            firstErr instanceof DOMException &&
+            (firstErr.name === 'NotAllowedError' ||
+              firstErr.name === 'PermissionDeniedError' ||
+              firstErr.name === 'AbortError')
+          ) {
+            throw firstErr;
+          }
+          // Retry with basic video+audio constraints (for browsers rejecting displaySurface/surfaceSwitching)
+          try {
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: true,
+            });
+          } catch (secondErr) {
+            if (
+              secondErr instanceof DOMException &&
+              (secondErr.name === 'NotAllowedError' ||
+                secondErr.name === 'PermissionDeniedError' ||
+                secondErr.name === 'AbortError')
+            ) {
+              throw secondErr;
+            }
+            // Final fallback: video-only (common when capturing a single window without system audio support)
+            if (audioOnly) throw secondErr;
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: false,
+            });
+          }
+        }
+
+        const videoTrack = stream.getVideoTracks()[0];
+        const audioTracks = stream.getAudioTracks();
+
+        if (audioOnly && audioTracks.length === 0) {
+          stream.getTracks().forEach((t) => t.stop());
+          handleUpdateSource(source.id, {
+            runtimeError:
+              'Aucune piste audio n’a été partagée. Relancez la capture en choisissant un onglet et en cochant « Partager l’audio ».',
+            runtimeStatus: null,
+          });
+          return;
+        }
 
         const video = document.createElement('video');
         video.srcObject = stream;
         video.playsInline = true;
         video.muted = true;
         video.autoplay = true;
-        await video.play();
 
+        // Wait briefly for metadata so WebGL gets exact dimensions on the very first frame
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          video.onloadedmetadata = finish;
+          window.setTimeout(finish, 800);
+        });
+
+        try {
+          await video.play();
+        } catch {
+          // Some browsers resolve play() automatically when autoplay is set
+        }
+
+        // Prevent accidental clipping/hiding when adding a screen capture
         registryRef.current.setStream(source.id, stream, video);
 
-        if (stream.getAudioTracks().length > 0) {
+        if (audioTracks.length > 0) {
           const engine = ensureAudioEngine();
           await engine.resume();
           const initial =
@@ -982,13 +1699,6 @@ export default function App() {
             createDefaultTrackSettings(source.id, source.name);
           setAudioTracksSettings((prev) => ({ ...prev, [source.id]: initial }));
           engine.attachAuxStream(source.id, source.name, stream, initial);
-        } else if (audioOnly) {
-          handleUpdateSource(source.id, {
-            runtimeError:
-              'Aucune piste audio n’a été partagée. Relancez la capture en cochant « Partager l’audio ».',
-            runtimeStatus: null,
-          });
-          return;
         }
 
         // Stop gracefully when user clicks browser "Stop sharing"
@@ -996,25 +1706,52 @@ export default function App() {
           track.onended = () => {
             registryRef.current.disposeSource(source.id);
             audioEngineRef.current?.detachAux(source.id);
-            handleUpdateSource(source.id, { runtimeStatus: 'Partage arrêté' });
+            handleUpdateSource(source.id, {
+              runtimeStatus: 'Partage arrêté',
+              runtimeError: null,
+            });
           };
         });
 
+        const settings = videoTrack?.getSettings?.() as
+          | (MediaTrackSettings & { displaySurface?: string })
+          | undefined;
+        const surfaceLabel =
+          settings?.displaySurface === 'monitor'
+            ? 'Écran entier'
+            : settings?.displaySurface === 'window'
+              ? 'Fenêtre'
+              : settings?.displaySurface === 'browser'
+                ? 'Onglet'
+                : 'Capture';
+        const resLabel =
+          settings?.width && settings?.height
+            ? ` ${settings.width}×${settings.height}`
+            : '';
+
         handleUpdateSource(source.id, {
           runtimeError: null,
-          runtimeStatus:
-            stream.getAudioTracks().length > 0
-              ? 'Capture active (vidéo + audio)'
-              : 'Capture vidéo active',
+          runtimeStatus: audioOnly
+            ? `Audio actif (${surfaceLabel})`
+            : audioTracks.length > 0
+              ? `${surfaceLabel}${resLabel} (vidéo + audio)`
+              : `${surfaceLabel}${resLabel} (vidéo)`,
         });
       } catch (err) {
+        const msg =
+          err instanceof DOMException && err.name === 'NotAllowedError'
+            ? err.message?.toLowerCase().includes('permissions policy') ||
+              err.message?.toLowerCase().includes('disallowed')
+              ? 'Capture bloquée par la politique de sécurité du navigateur ou de l’iframe. Ouvrez l’application dans un nouvel onglet (Chrome/Edge/Firefox) pour autoriser la capture d’écran/fenêtre.'
+              : 'Capture annulée ou refusée. Cliquez à nouveau et autorisez l’écran, la fenêtre ou l’onglet souhaité.'
+            : formatMediaError(err, 'Capture d’écran ou de fenêtre annulée ou refusée.');
         handleUpdateSource(source.id, {
-          runtimeError: formatMediaError(err, 'Capture d’écran annulée ou refusée.'),
+          runtimeError: msg,
           runtimeStatus: null,
         });
       }
     },
-    [handleUpdateSource, ensureAudioEngine]
+    [handleUpdateSource, ensureAudioEngine, fpsPreset]
   );
 
   const handleLoadImageFile = useCallback(
@@ -1314,8 +2051,20 @@ export default function App() {
     }
 
     try {
-      const videoStream = canvas.captureStream(fpsPreset);
-      const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+      const captured = compositorRef.current
+        ? compositorRef.current.createCaptureStream(fpsPreset)
+        : (() => {
+            const s = canvas.captureStream(fpsPreset);
+            return { stream: s, release: () => s.getTracks().forEach((t) => t.stop()) };
+          })();
+      const videoStream = captured.stream;
+      const videoTracks = videoStream.getVideoTracks();
+      if (videoTracks.length === 0) {
+        captured.release();
+        setRecordingError('Aucune piste vidéo détectée sur le canevas de composition.');
+        return;
+      }
+      const tracks: MediaStreamTrack[] = [...videoTracks];
 
       const engine = ensureAudioEngine();
       void engine.resume();
@@ -1331,7 +2080,10 @@ export default function App() {
       chunksRef.current = [];
       setRecordedBytes(0);
       setRecordingSeconds(0);
+      setIsRecordingPaused(false);
       recordStartTimeRef.current = performance.now();
+      recordPausedAtRef.current = null;
+      recordPausedTotalMsRef.current = 0;
       recordThumbnailRef.current = compositorRef.current?.captureThumbnailDataUrl() ?? null;
 
       recorder.ondataavailable = (ev) => {
@@ -1344,6 +2096,8 @@ export default function App() {
       recorder.onerror = () => {
         setRecordingError('Erreur pendant l’encodage vidéo.');
         setIsRecording(false);
+        setIsRecordingPaused(false);
+        captured.release();
         if (recordTimerRef.current !== null) {
           window.clearInterval(recordTimerRef.current);
           recordTimerRef.current = null;
@@ -1355,43 +2109,96 @@ export default function App() {
           window.clearInterval(recordTimerRef.current);
           recordTimerRef.current = null;
         }
-        const duration = (performance.now() - recordStartTimeRef.current) / 1000;
+        const pausedExtra =
+          recordPausedAtRef.current !== null ? performance.now() - recordPausedAtRef.current : 0;
+        const duration = Math.max(
+          0,
+          (performance.now() - recordStartTimeRef.current - recordPausedTotalMsRef.current - pausedExtra) /
+            1000
+        );
         const blob = new Blob(chunksRef.current, { type: activeCodec.mimeType });
         chunksRef.current = [];
-        if (blob.size > 0) {
-          const url = URL.createObjectURL(blob);
-          setRecordedAssets((prev) => [
-            {
-              id: generateId('rec'),
-              kind: 'video',
-              filename: buildRecordingFilename(activeCodec.extension),
-              url,
-              blob,
-              sizeBytes: blob.size,
-              durationSec: duration,
-              width: outputWidth,
-              height: outputHeight,
-              fps: fpsPreset,
-              mimeType: activeCodec.mimeType,
-              formatLabel: activeCodec.shortLabel,
-              createdAt: new Date(),
-              thumbnailUrl: recordThumbnailRef.current,
-            },
-            ...prev,
-          ]);
-        }
-        videoStream.getTracks().forEach((t) => t.stop());
+        captured.release();
         setIsRecording(false);
+        setIsRecordingPaused(false);
+        recordPausedAtRef.current = null;
+        recordPausedTotalMsRef.current = 0;
         setRecordingSeconds(0);
         setRecordedBytes(0);
         recorderRef.current = null;
+
+        if (blob.size > 0) {
+          const filename = buildRecordingFilename(activeCodec.extension);
+          const url = URL.createObjectURL(blob);
+          const newAsset: RecordedAsset = {
+            id: generateId('rec'),
+            kind: 'video',
+            filename,
+            url,
+            blob,
+            sizeBytes: blob.size,
+            durationSec: duration,
+            width: outputWidth,
+            height: outputHeight,
+            fps: fpsPreset,
+            mimeType: activeCodec.mimeType,
+            formatLabel: activeCodec.shortLabel,
+            createdAt: new Date(),
+            thumbnailUrl: recordThumbnailRef.current,
+            notes: '',
+            storageState: firebaseUser?.emailVerified ? 'synced' : 'local',
+          };
+          setRecordedAssets((prev) => [newAsset, ...prev]);
+          void saveLocalAsset(newAsset);
+          if (firebaseUser?.emailVerified) {
+            void saveCloudRecordingMeta(firebaseUser.uid, newAsset).catch(() => {});
+          }
+          recordChange(
+            'recording',
+            'record_video',
+            `Enregistrement vidéo : ${filename} (${Math.round(duration)} s)`
+          );
+
+          // Real verification: catch mobile browsers that emit audio-only MP4 files
+          void probeVideoBlob(blob).then(async (probe) => {
+            if (!probe.hasVideo) {
+              const fallback = getWebmFallbackCodec(supportedCodecs);
+              if (fallback && fallback.mimeType !== activeCodec.mimeType) {
+                setSelectedMimeType(fallback.mimeType);
+                setRecordingError(
+                  `Ce navigateur a enregistré ${activeCodec.shortLabel} sans piste vidéo (audio seul). Bascule automatique vers ${fallback.label} pour le prochain enregistrement.`
+                );
+              } else {
+                setRecordingError(
+                  'Attention : la piste vidéo est absente dans ce fichier. Essayez un autre codec dans Réglages.'
+                );
+              }
+            } else if (autoSaveToDeviceRef.current) {
+              const saved = await saveBlobToDevice(blob, filename);
+              setSnapshotFeedback(
+                saved.method === 'folder'
+                  ? `Vidéo enregistrée dans « ${saved.locationLabel} » : ${filename}`
+                  : `Vidéo envoyée vers ${saved.locationLabel} : ${filename}`
+              );
+              window.setTimeout(() => setSnapshotFeedback(null), 4000);
+            }
+          });
+        }
       };
 
       recorderRef.current = recorder;
       recorder.start(500);
       setIsRecording(true);
       recordTimerRef.current = window.setInterval(() => {
-        setRecordingSeconds((performance.now() - recordStartTimeRef.current) / 1000);
+        const pausedExtra =
+          recordPausedAtRef.current !== null ? performance.now() - recordPausedAtRef.current : 0;
+        setRecordingSeconds(
+          Math.max(
+            0,
+            (performance.now() - recordStartTimeRef.current - recordPausedTotalMsRef.current - pausedExtra) /
+              1000
+          )
+        );
       }, 250);
     } catch (err) {
       setRecordingError(formatMediaError(err, 'Impossible de démarrer l’enregistrement.'));
@@ -1405,7 +2212,128 @@ export default function App() {
     ensureAudioEngine,
     outputWidth,
     outputHeight,
+    firebaseUser,
+    recordChange,
   ]);
+
+  const handleTogglePauseRecord = useCallback(() => {
+    const rec = recorderRef.current;
+    if (!rec || !isRecording) return;
+    try {
+      if (rec.state === 'recording') {
+        rec.pause();
+        recordPausedAtRef.current = performance.now();
+        setIsRecordingPaused(true);
+      } else if (rec.state === 'paused') {
+        rec.resume();
+        if (recordPausedAtRef.current !== null) {
+          recordPausedTotalMsRef.current += performance.now() - recordPausedAtRef.current;
+          recordPausedAtRef.current = null;
+        }
+        setIsRecordingPaused(false);
+      }
+    } catch {
+      setRecordingError('Pause / reprise non supportée par ce navigateur.');
+    }
+  }, [isRecording]);
+
+  const handleToggleReplayBuffer = useCallback(() => {
+    const engine = replayEngineRef.current;
+    if (engine.isActive()) {
+      engine.stop();
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const activeCodec =
+      supportedCodecs.find((c) => c.mimeType === selectedMimeType) ?? supportedCodecs[0];
+    if (!activeCodec) {
+      setRecordingError('Aucun codec vidéo disponible pour le Replay Buffer.');
+      return;
+    }
+    const audioEngine = ensureAudioEngine();
+    void audioEngine.resume();
+    engine.start({
+      canvas,
+      createVideoStream: compositorRef.current
+        ? (fps) => compositorRef.current!.createCaptureStream(fps)
+        : undefined,
+      getAudioTracks: () => audioEngine.getOutputStream().getAudioTracks(),
+      codec: activeCodec,
+      fps: fpsPreset,
+      bitrate,
+      windowSec: replayWindowSec,
+      onSaved: (blob, durationSec, codec) => {
+        const url = URL.createObjectURL(blob);
+        const filename = `Replay_${buildRecordingFilename(codec.extension)}`;
+        const newAsset: RecordedAsset = {
+          id: generateId('rpl'),
+          kind: 'video',
+          filename,
+          url,
+          blob,
+          sizeBytes: blob.size,
+          durationSec,
+          width: outputWidth,
+          height: outputHeight,
+          fps: fpsPreset,
+          mimeType: codec.mimeType,
+          formatLabel: `Replay ${codec.shortLabel}`,
+          createdAt: new Date(),
+          thumbnailUrl: compositorRef.current?.captureThumbnailDataUrl() ?? null,
+          notes: '',
+          storageState: firebaseUser?.emailVerified ? 'synced' : 'local',
+        };
+        setRecordedAssets((prev) => [newAsset, ...prev]);
+        void saveLocalAsset(newAsset);
+        if (firebaseUser?.emailVerified) {
+          void saveCloudRecordingMeta(firebaseUser.uid, newAsset).catch(() => {});
+        }
+        recordChange('recording', 'save_replay', `Replay sauvegardé : ${filename} (${Math.round(durationSec)} s)`);
+        void probeVideoBlob(blob).then(async (probe) => {
+          if (!probe.hasVideo) {
+            const fallback = getWebmFallbackCodec(supportedCodecs);
+            if (fallback && fallback.mimeType !== codec.mimeType) {
+              setSelectedMimeType(fallback.mimeType);
+              setRecordingError(
+                `Replay ${codec.shortLabel} sans piste vidéo. Bascule automatique vers ${fallback.label}.`
+              );
+            }
+          } else if (autoSaveToDeviceRef.current) {
+            const saved = await saveBlobToDevice(blob, filename);
+            setSnapshotFeedback(
+              saved.method === 'folder'
+                ? `Replay enregistré dans « ${saved.locationLabel} » : ${filename}`
+                : `Replay envoyé vers ${saved.locationLabel} : ${filename}`
+            );
+            window.setTimeout(() => setSnapshotFeedback(null), 4000);
+          } else {
+            setSnapshotFeedback(`Replay sauvegardé : ${filename} (${Math.round(durationSec)} s)`);
+            window.setTimeout(() => setSnapshotFeedback(null), 3500);
+          }
+        });
+      },
+      onStatus: setReplayStatus,
+    });
+  }, [
+    supportedCodecs,
+    selectedMimeType,
+    ensureAudioEngine,
+    fpsPreset,
+    bitrate,
+    replayWindowSec,
+    outputWidth,
+    outputHeight,
+    firebaseUser,
+    recordChange,
+  ]);
+
+  const handleSaveReplay = useCallback(() => {
+    const ok = replayEngineRef.current.saveReplay();
+    if (!ok) {
+      setRecordingError('Le tampon de relecture n’a pas encore assez de données.');
+    }
+  }, []);
 
   const handleCaptureSnapshot = useCallback(async () => {
     const compositor = compositorRef.current;
@@ -1414,36 +2342,305 @@ export default function App() {
     if (!blob) return;
     const url = URL.createObjectURL(blob);
     const filename = buildRecordingFilename('png');
-    setRecordedAssets((prev) => [
-      {
-        id: generateId('img'),
-        kind: 'image',
-        filename,
-        url,
-        blob,
-        sizeBytes: blob.size,
-        durationSec: 0,
-        width: outputWidth,
-        height: outputHeight,
-        fps: fpsPreset,
-        mimeType: 'image/png',
-        formatLabel: 'PNG',
-        createdAt: new Date(),
-        thumbnailUrl: url,
-      },
-      ...prev,
-    ]);
-    setSnapshotFeedback(`Capture enregistrée : ${filename}`);
-    window.setTimeout(() => setSnapshotFeedback(null), 3000);
-  }, [outputWidth, outputHeight, fpsPreset]);
+    const newAsset: RecordedAsset = {
+      id: generateId('img'),
+      kind: 'image',
+      filename,
+      url,
+      blob,
+      sizeBytes: blob.size,
+      durationSec: 0,
+      width: outputWidth,
+      height: outputHeight,
+      fps: fpsPreset,
+      mimeType: 'image/png',
+      formatLabel: 'PNG',
+      createdAt: new Date(),
+      thumbnailUrl: url,
+      notes: '',
+      storageState: firebaseUser?.emailVerified ? 'synced' : 'local',
+    };
+    setRecordedAssets((prev) => [newAsset, ...prev]);
+    void saveLocalAsset(newAsset);
+    if (firebaseUser?.emailVerified) {
+      void saveCloudRecordingMeta(firebaseUser.uid, newAsset).catch(() => {});
+    }
+    recordChange('recording', 'capture_png', `Capture PNG : ${filename}`);
+    if (autoSaveToDeviceRef.current) {
+      const saved = await saveBlobToDevice(blob, filename);
+      setSnapshotFeedback(
+        saved.method === 'folder'
+          ? `Capture enregistrée dans « ${saved.locationLabel} » : ${filename}`
+          : `Capture envoyée vers ${saved.locationLabel} : ${filename}`
+      );
+    } else {
+      setSnapshotFeedback(`Capture enregistrée : ${filename}`);
+    }
+    window.setTimeout(() => setSnapshotFeedback(null), 3500);
+  }, [outputWidth, outputHeight, fpsPreset, firebaseUser, recordChange]);
 
-  const handleDeleteAsset = useCallback((id: string) => {
-    setRecordedAssets((prev) => {
-      const target = prev.find((item) => item.id === id);
-      if (target) URL.revokeObjectURL(target.url);
-      return prev.filter((item) => item.id !== id);
-    });
+  const handleToggleAutoSave = useCallback((enabled: boolean) => {
+    setAutoSaveToDevice(enabled);
+    saveAutoSavePreference(enabled);
   }, []);
+
+  const handlePickOutputFolder = useCallback(async () => {
+    setFolderFeedback(null);
+    try {
+      const info = await pickOutputFolder();
+      setOutputFolder(info);
+      setFolderFeedback(`Dossier d’enregistrement défini : ${info.name}`);
+      recordChange('settings', 'output_folder', `Dossier de sortie : ${info.name}`);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setFolderFeedback(
+        err instanceof Error ? err.message : 'Impossible de sélectionner ce dossier.'
+      );
+    }
+  }, [recordChange]);
+
+  const handleResetOutputFolder = useCallback(async () => {
+    await clearOutputFolder();
+    setOutputFolder(null);
+    setFolderFeedback('Destination réinitialisée vers Téléchargements / Vidéos par défaut.');
+  }, []);
+
+  // Global OBS-style keyboard hotkeys
+  useEffect(() => {
+    if (!hotkeysEnabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTriggerCut();
+        return;
+      }
+      if (key === 't') {
+        handleTriggerTransition();
+        return;
+      }
+      if (key === 'r') {
+        handleToggleRecord();
+        return;
+      }
+      if (key === 'p') {
+        handleTogglePauseRecord();
+        return;
+      }
+      if (key === 'b') {
+        handleSaveReplay();
+        return;
+      }
+      if (key === 's') {
+        void handleCaptureSnapshot();
+        return;
+      }
+      if (key === 'm') {
+        setAudioMuted((v) => !v);
+        return;
+      }
+      if (key === 'f') {
+        setShowTestCard((v) => !v);
+        return;
+      }
+      if (key >= '1' && key <= '9') {
+        const idx = Number(key) - 1;
+        const targetScene = activeCollection.scenes[idx];
+        if (targetScene) {
+          handleSelectScene(targetScene.id);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    hotkeysEnabled,
+    handleTriggerCut,
+    handleTriggerTransition,
+    handleToggleRecord,
+    handleTogglePauseRecord,
+    handleSaveReplay,
+    handleCaptureSnapshot,
+    handleSelectScene,
+    activeCollection.scenes,
+  ]);
+
+  const handleDeleteAsset = useCallback(
+    (id: string) => {
+      const target = assetsRef.current.find((item) => item.id === id);
+      setRecordedAssets((prev) => {
+        const found = prev.find((item) => item.id === id);
+        if (found?.url) URL.revokeObjectURL(found.url);
+        return prev.filter((item) => item.id !== id);
+      });
+      void deleteLocalAsset(id);
+      if (firebaseUser?.emailVerified) {
+        void deleteCloudRecordingMeta(firebaseUser.uid, id).catch(() => {});
+      }
+      if (target) {
+        recordChange('recording', 'delete_asset', `Suppression : ${target.filename}`);
+      }
+    },
+    [firebaseUser, recordChange]
+  );
+
+  const handleUpdateAssetNotes = useCallback(
+    (id: string, notes: string) => {
+      const target = assetsRef.current.find((item) => item.id === id);
+      setRecordedAssets((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, notes } : item))
+      );
+      void updateLocalAssetMeta(id, { notes });
+      if (firebaseUser?.emailVerified && target) {
+        void updateCloudRecordingMeta(firebaseUser.uid, id, {
+          notes,
+          filename: target.filename,
+        }).catch(() => {});
+      }
+      if (target) {
+        recordChange('recording', 'edit_note', `Note modifiée : ${target.filename}`);
+      }
+    },
+    [firebaseUser, recordChange]
+  );
+
+  const handleCloudSignIn = useCallback(async () => {
+    await signInWithGoogle();
+  }, []);
+
+  const handleCloudSignOut = useCallback(async () => {
+    await signOutAccount();
+    cloudHydratedUidRef.current = null;
+    setCloudSyncState('local');
+    setCloudSyncError(null);
+  }, []);
+
+  const handleCloudSaveNow = useCallback(async () => {
+    if (!firebaseUser?.emailVerified) {
+      throw new Error('Connectez-vous avec un compte Google vérifié.');
+    }
+    setCloudSyncState('syncing');
+    setCloudSyncError(null);
+    try {
+      for (const col of collectionsRef.current) {
+        await saveCloudCollection(firebaseUser.uid, col);
+        lastSavedCollectionsHashRef.current[col.id] = JSON.stringify(col);
+      }
+      await saveCloudStudioSettings(firebaseUser.uid, persistedSettingsRef.current);
+      lastSavedSettingsHashRef.current = JSON.stringify(persistedSettingsRef.current);
+      for (const asset of assetsRef.current) {
+        if (asset.blob || asset.url) {
+          await saveCloudRecordingMeta(firebaseUser.uid, asset);
+        }
+      }
+      setRecordedAssets((prev) =>
+        prev.map((a) => (a.url ? { ...a, storageState: 'synced' } : a))
+      );
+      setLastSyncedAtMs(Date.now());
+      setCloudSyncState('synced');
+      recordChange('settings', 'manual_sync', 'Sauvegarde manuelle vers Firestore');
+    } catch (err) {
+      setCloudSyncState('error');
+      const msg = err instanceof Error ? err.message : 'Erreur de sauvegarde cloud.';
+      setCloudSyncError(msg);
+      throw err;
+    }
+  }, [firebaseUser, recordChange]);
+
+  const handleReloadFromCloud = useCallback(async () => {
+    if (!firebaseUser?.emailVerified) {
+      throw new Error('Connectez-vous avec un compte Google vérifié.');
+    }
+    setCloudSyncState('syncing');
+    setCloudSyncError(null);
+    try {
+      const snap = await loadCloudSnapshot(firebaseUser.uid);
+      applyCloudSnapshot(snap);
+      setLastSyncedAtMs(Date.now());
+      setCloudSyncState('synced');
+    } catch (err) {
+      setCloudSyncState('error');
+      const msg = err instanceof Error ? err.message : 'Impossible de recharger depuis Firestore.';
+      setCloudSyncError(msg);
+      throw err;
+    }
+  }, [firebaseUser, applyCloudSnapshot]);
+
+  const handleExportBackup = useCallback(() => {
+    const json = buildWorkspaceBackupJson(collectionsRef.current, persistedSettingsRef.current, changelog);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `StudioMobile_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    recordChange('settings', 'export_backup', 'Export JSON du studio');
+  }, [changelog, recordChange]);
+
+  const handleImportBackup = useCallback(
+    async (file: File) => {
+      const text = await file.text();
+      const backup = parseWorkspaceBackupJson(text);
+      setCollections(backup.collections);
+      const nextColId = backup.collections.some((c) => c.id === backup.settings.activeCollectionId)
+        ? backup.settings.activeCollectionId
+        : backup.collections[0].id;
+      setActiveCollectionId(nextColId);
+      const col = backup.collections.find((c) => c.id === nextColId) ?? backup.collections[0];
+      setPreviewSceneId(col.scenes[1]?.id ?? col.activeSceneId);
+      setPreviewDraft(null);
+      setPreviewDirty(false);
+      setStudioMode(backup.settings.studioMode);
+      setOrientation(backup.settings.orientation);
+      setResolution(backup.settings.resolution);
+      setFpsPreset(backup.settings.fpsPreset);
+      setBitrate(backup.settings.bitrate);
+      setShowGuides(backup.settings.showGuides);
+      setReplayWindowSec(backup.settings.replayWindowSec);
+      setHotkeysEnabled(backup.settings.hotkeysEnabled);
+      setSelectedAudioOutputId(backup.settings.selectedAudioOutputId ?? '');
+      setMasterMonitorEnabled(Boolean(backup.settings.masterMonitorEnabled));
+      if (backup.settings.transitionConfig) {
+        setTransitionConfig((prev) => ({ ...prev, ...backup.settings.transitionConfig }));
+      }
+      if (backup.settings.audioTracksSettings) {
+        setAudioTracksSettings(backup.settings.audioTracksSettings);
+      }
+      if (backup.settings.streamProfile) {
+        setStreamConfig((prev) => ({ ...prev, ...backup.settings.streamProfile }));
+      }
+      if (backup.changelog.length > 0) {
+        setChangelog(backup.changelog);
+      }
+      recordChange('settings', 'import_backup', `Restauration JSON : ${file.name}`);
+    },
+    [recordChange]
+  );
+
+  const handleDeleteLogEntry = useCallback(
+    (entryId: string) => {
+      setChangelog((prev) => prev.filter((e) => e.id !== entryId));
+      if (firebaseUser?.emailVerified) {
+        void deleteCloudChangeLogEntry(firebaseUser.uid, entryId).catch(() => {});
+      }
+    },
+    [firebaseUser]
+  );
 
   const handleToggleTrackMute = useCallback(
     (trackId: string) => {
@@ -1461,11 +2658,59 @@ export default function App() {
     [handleUpdateTrackSettings]
   );
 
+  const handleToggleMasterMonitor = useCallback(() => {
+    const engine = ensureAudioEngine();
+    setMasterMonitorEnabled((prev) => {
+      const next = !prev;
+      engine.setMasterMonitorEnabled(next);
+      return next;
+    });
+  }, [ensureAudioEngine]);
+
+  const handleSelectAudioOutput = useCallback(
+    async (deviceId: string) => {
+      const engine = ensureAudioEngine();
+      setAudioOutputError(null);
+      const res = await engine.setOutputDevice(deviceId);
+      if (res.ok) {
+        setSelectedAudioOutputId(deviceId);
+      } else {
+        setAudioOutputError(res.error ?? 'Impossible de sélectionner cette sortie audio.');
+      }
+    },
+    [ensureAudioEngine]
+  );
+
+  const handlePickAudioOutput = useCallback(async () => {
+    const md = navigator.mediaDevices as MediaDevices & {
+      selectAudioOutput?: (options?: { deviceId?: string }) => Promise<MediaDeviceInfo>;
+    };
+    if (typeof md?.selectAudioOutput !== 'function') return;
+    setAudioOutputError(null);
+    try {
+      const chosen = await md.selectAudioOutput();
+      await refreshDevices();
+      await handleSelectAudioOutput(chosen.deviceId);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        return; // User cancelled picker
+      }
+      setAudioOutputError(
+        formatMediaError(err, 'Impossible d’ouvrir le sélecteur de sortie audio.')
+      );
+    }
+  }, [refreshDevices, handleSelectAudioOutput]);
+
   const handleToggleStream = useCallback(async () => {
     const engine = streamEngineRef.current;
     if (engine.isActive() || streamState.status === 'connecting') {
       await engine.stop(false);
-      streamVideoTrackStreamRef.current?.getTracks().forEach((t) => t.stop());
+      if (streamCaptureReleaseRef.current) {
+        streamCaptureReleaseRef.current();
+        streamCaptureReleaseRef.current = null;
+      } else {
+        streamVideoTrackStreamRef.current?.getTracks().forEach((t) => t.stop());
+      }
       streamVideoTrackStreamRef.current = null;
       setStreamState((prev) => ({ ...prev, status: 'stopped', measuredKbps: 0 }));
       return;
@@ -1476,10 +2721,16 @@ export default function App() {
 
     const audioEngine = ensureAudioEngine();
     await audioEngine.resume();
-    const videoStream = canvas.captureStream(fpsPreset);
-    streamVideoTrackStreamRef.current = videoStream;
+    const captured = compositorRef.current
+      ? compositorRef.current.createCaptureStream(fpsPreset)
+      : (() => {
+          const s = canvas.captureStream(fpsPreset);
+          return { stream: s, release: () => s.getTracks().forEach((t) => t.stop()) };
+        })();
+    streamCaptureReleaseRef.current = captured.release;
+    streamVideoTrackStreamRef.current = captured.stream;
     const mixed = new MediaStream([
-      ...videoStream.getVideoTracks(),
+      ...captured.stream.getVideoTracks(),
       ...audioEngine.getOutputStream().getAudioTracks(),
     ]);
 
@@ -1506,7 +2757,12 @@ export default function App() {
             : {}),
         }));
         if (status === 'error' || status === 'stopped' || status === 'idle') {
-          streamVideoTrackStreamRef.current?.getTracks().forEach((t) => t.stop());
+          if (streamCaptureReleaseRef.current) {
+            streamCaptureReleaseRef.current();
+            streamCaptureReleaseRef.current = null;
+          } else {
+            streamVideoTrackStreamRef.current?.getTracks().forEach((t) => t.stop());
+          }
           streamVideoTrackStreamRef.current = null;
         }
       },
@@ -1558,50 +2814,74 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0c0c12] text-[#f4f4f8]">
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0c0c12] text-[#f4f4f8]">
       {/* Top Broadcast Header */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[#202032] bg-[#11111a] px-3 sm:px-4">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#7c3aed] shadow-[0_0_16px_rgba(124,58,237,0.45)]">
-            <Play className="h-4 w-4 fill-white text-white" />
+      <header className="safe-px flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[#202032] bg-[#11111a] px-3 sm:px-4 land-short:h-10 land-short:gap-1.5">
+        <div className="flex min-w-0 items-center gap-2.5 land-short:gap-1.5">
+          <HeaderMenu
+            activeTab={activeTab}
+            studioMode={studioMode}
+            inspectorOpen={inspectorOpen}
+            inspectorTab={inspectorTab}
+            isStreaming={isStreaming}
+            recordingsCount={recordedAssets.length}
+            statsOpen={statsOpen}
+            cloudSyncState={cloudSyncState}
+            onSelectTab={handleSelectSidebarTab}
+            onSelectMulticam={handleSelectMulticam}
+            onOpenInspector={openInspectorAt}
+            onToggleStats={() => setStatsOpen((v) => !v)}
+            onOpenHotkeys={() => setHotkeysOpen(true)}
+            onOpenCloudData={() => setCloudModalOpen(true)}
+          />
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#7c3aed] shadow-[0_0_16px_rgba(124,58,237,0.45)] land-short:h-6 land-short:w-6 land-short:rounded-md">
+            <Play className="h-4 w-4 fill-white text-white land-short:h-3 land-short:w-3" />
           </div>
-          <span className="truncate text-[15px] font-bold tracking-tight text-white sm:text-[17px]">
+          <span className="truncate text-[15px] font-bold tracking-tight text-white sm:text-[17px] land-short:text-[13px]">
             Studio Mobile
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2.5">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 land-short:gap-1">
           {/* Real status pill */}
           {isLive ? (
             <button
               type="button"
               onClick={() => setActiveTab('stream')}
-              className="flex items-center gap-1.5 rounded-full border border-[#22c55e]/30 bg-[#10291c] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#4ade80] transition-colors hover:bg-[#143524] sm:px-3"
+              className="flex items-center gap-1.5 rounded-full border border-[#22c55e]/30 bg-[#10291c] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#4ade80] transition-colors hover:bg-[#143524] sm:px-3 land-short:px-2 land-short:py-0.5 land-short:text-[10px]"
             >
-              <span className="h-2 w-2 animate-pulse rounded-full bg-[#22c55e]" />
+              <span className="h-2 w-2 animate-pulse rounded-full bg-[#22c55e] land-short:h-1.5 land-short:w-1.5" />
               EN DIRECT
             </button>
           ) : streamState.status === 'connecting' ? (
             <button
               type="button"
               onClick={() => setActiveTab('stream')}
-              className="flex items-center gap-1.5 rounded-full border border-[#f59e0b]/35 bg-[#2a2010] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#fbbf24] sm:px-3"
+              className="flex items-center gap-1.5 rounded-full border border-[#f59e0b]/35 bg-[#2a2010] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#fbbf24] sm:px-3 land-short:px-2 land-short:py-0.5 land-short:text-[10px]"
             >
-              <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b]" />
+              <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b] land-short:h-1.5 land-short:w-1.5" />
               CONNEXION
             </button>
           ) : isRecording ? (
             <button
               type="button"
               onClick={() => setActiveTab('studio')}
-              className="flex items-center gap-1.5 rounded-full border border-[#ef4444]/40 bg-[#2d1418] px-2.5 py-1 text-[11px] font-bold tracking-wide text-[#f87171] sm:px-3"
+              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-bold tracking-wide sm:px-3 land-short:px-2 land-short:py-0.5 land-short:text-[10px] ${
+                isRecordingPaused
+                  ? 'border-[#f59e0b]/40 bg-[#2a2010] text-[#fbbf24]'
+                  : 'border-[#ef4444]/40 bg-[#2d1418] text-[#f87171]'
+              }`}
             >
-              <span className="h-2 w-2 animate-pulse rounded-full bg-[#ef4444]" />
-              REC
+              <span
+                className={`h-2 w-2 rounded-full land-short:h-1.5 land-short:w-1.5 ${
+                  isRecordingPaused ? 'bg-[#f59e0b]' : 'animate-pulse bg-[#ef4444]'
+                }`}
+              />
+              {isRecordingPaused ? 'PAUSE' : 'REC'}
             </button>
           ) : (
-            <span className="flex items-center gap-1.5 rounded-full border border-[#27273b] bg-[#181824] px-2.5 py-1 text-[11px] font-semibold tracking-wide text-[#9898b0] sm:px-3">
-              <span className="h-2 w-2 rounded-full bg-[#5b5b75]" />
+            <span className="flex items-center gap-1.5 rounded-full border border-[#27273b] bg-[#181824] px-2.5 py-1 text-[11px] font-semibold tracking-wide text-[#9898b0] sm:px-3 land-short:px-2 land-short:py-0.5 land-short:text-[10px]">
+              <span className="h-2 w-2 rounded-full bg-[#5b5b75] land-short:h-1.5 land-short:w-1.5" />
               <span className="hidden sm:inline">HORS LIGNE</span>
               <span className="sm:hidden">PRÊT</span>
             </span>
@@ -1609,7 +2889,7 @@ export default function App() {
 
           {/* Real duration timer */}
           <span
-            className={`hidden rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 font-mono text-[12px] tabular-nums sm:inline-flex ${
+            className={`hidden rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 font-mono text-[12px] tabular-nums sm:inline-flex land-short:px-2 land-short:py-0.5 land-short:text-[10px] ${
               headerTimerSec > 0 ? 'text-white' : 'text-[#7c7c96]'
             }`}
           >
@@ -1617,7 +2897,7 @@ export default function App() {
           </span>
 
           {/* Real resolution & FPS */}
-          <span className="hidden rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] lg:inline-flex">
+          <span className="hidden rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] lg:inline-flex land-short:px-2 land-short:py-0.5 land-short:text-[10px]">
             {resolution} · {displayFps} FPS
           </span>
 
@@ -1628,10 +2908,10 @@ export default function App() {
                 ? 'Débit montant mesuré en temps réel'
                 : 'Débit vidéo configuré pour l’encodage'
             }
-            className="hidden items-center gap-1 rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] md:inline-flex"
+            className="hidden items-center gap-1 rounded-full border border-[#27273b] bg-[#181824] px-3 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] md:inline-flex land-short:px-2 land-short:py-0.5 land-short:text-[10px]"
           >
             <Upload
-              className={`h-3.5 w-3.5 ${
+              className={`h-3.5 w-3.5 land-short:h-3 land-short:w-3 ${
                 isLive || isRecording ? 'text-[#22c55e]' : 'text-[#7c7c96]'
               }`}
             />
@@ -1642,13 +2922,13 @@ export default function App() {
           {batteryInfo !== null && (
             <span
               title="Niveau de batterie réel de l’appareil"
-              className="hidden items-center gap-1.5 rounded-full border border-[#27273b] bg-[#181824] px-2.5 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] sm:inline-flex"
+              className="hidden items-center gap-1.5 rounded-full border border-[#27273b] bg-[#181824] px-2.5 py-1 text-[12px] font-medium tabular-nums text-[#e2e2f0] sm:inline-flex land-short:px-2 land-short:py-0.5 land-short:text-[10px]"
             >
               {batteryInfo.charging ? (
-                <BatteryCharging className="h-4 w-4 text-[#22c55e]" />
+                <BatteryCharging className="h-4 w-4 text-[#22c55e] land-short:h-3 land-short:w-3" />
               ) : (
                 <Battery
-                  className={`h-4 w-4 ${
+                  className={`h-4 w-4 land-short:h-3 land-short:w-3 ${
                     batteryInfo.level <= 20 ? 'text-[#ef4444]' : 'text-[#22c55e]'
                   }`}
                 />
@@ -1662,26 +2942,14 @@ export default function App() {
             type="button"
             onClick={() => openInspectorAt('base')}
             aria-label="Réglages vidéo et encodeur"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27273b] bg-[#181824] text-[#b4b4cc] transition-colors hover:border-[#7c3aed]/60 hover:bg-[#202033] hover:text-white"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27273b] bg-[#181824] text-[#b4b4cc] transition-colors hover:border-[#7c3aed]/60 hover:bg-[#202033] hover:text-white land-short:h-7 land-short:w-7"
           >
-            <Settings className="h-4 w-4" />
+            <Settings className="h-4 w-4 land-short:h-3.5 land-short:w-3.5" />
           </button>
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <StudioSidebar
-          activeTab={activeTab}
-          studioMode={studioMode}
-          inspectorOpen={inspectorOpen}
-          inspectorTab={inspectorTab}
-          isStreaming={isStreaming}
-          recordingsCount={recordedAssets.length}
-          onSelectTab={handleSelectSidebarTab}
-          onSelectMulticam={handleSelectMulticam}
-          onOpenInspector={openInspectorAt}
-        />
-
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {/* Keep StudioWorkspace mounted so active WebGL rendering, recording & live streaming survive tab switches */}
         <div className={activeTab === 'studio' ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'hidden'}>
           <StudioWorkspace
@@ -1696,6 +2964,11 @@ export default function App() {
             activeCollection={activeCollection}
             programScene={programScene}
             previewScene={previewScene}
+            previewSourceSceneId={basePreviewScene.id}
+            previewDirty={previewDirty}
+            canTransition={canTransition}
+            onSyncPreviewFromProgram={handleSyncPreviewFromProgram}
+            onResetPreviewDraft={handleResetPreviewDraft}
             editableScene={activeScene}
             selectedSourceId={selectedSourceId}
             showTestCard={showTestCard}
@@ -1720,10 +2993,17 @@ export default function App() {
             mixerTracks={mixerTracks}
             glRendererName={glRendererName}
             isRecording={isRecording}
+            isRecordingPaused={isRecordingPaused}
             recordingSeconds={recordingSeconds}
             recordedBytes={recordedBytes}
             recordingError={recordingError}
             snapshotFeedback={snapshotFeedback}
+            replayStatus={replayStatus}
+            replayWindowSec={replayWindowSec}
+            onChangeReplayWindow={setReplayWindowSec}
+            onToggleReplayBuffer={handleToggleReplayBuffer}
+            onSaveReplay={handleSaveReplay}
+            onTogglePauseRecord={handleTogglePauseRecord}
             streamConfig={streamConfig}
             streamState={streamState}
             onOpenStreamTab={() => setActiveTab('stream')}
@@ -1749,6 +3029,8 @@ export default function App() {
             if (col) {
               setPreviewSceneId(col.scenes[1]?.id ?? col.activeSceneId);
             }
+            setPreviewDirty(false);
+            setPreviewDraft(null);
             setSelectedSourceId(null);
           }}
           onCreateCollection={handleCreateCollection}
@@ -1771,7 +3053,9 @@ export default function App() {
           onRefreshDevices={() => void refreshDevices()}
           onStartCameraSource={(src) => void handleStartCameraSource(src)}
           onStopMediaSource={handleStopMediaSource}
-          onStartScreenCapture={(src, audioOnly) => void handleStartScreenCapture(src, audioOnly)}
+          onStartScreenCapture={(src, audioOnly, surface) =>
+            void handleStartScreenCapture(src, audioOnly, surface)
+          }
           onLoadImageFile={(id, file) => void handleLoadImageFile(id, file)}
           onLoadSlideshowFiles={(id, files) => void handleLoadSlideshowFiles(id, files)}
           onSlideshowStep={handleSlideshowStep}
@@ -1812,10 +3096,20 @@ export default function App() {
             micActive={micActive}
             testToneEnabled={testToneEnabled}
             audioSampleRate={audioSampleRate}
+            audioOutputs={devices.audioOutputs}
+            selectedAudioOutputId={selectedAudioOutputId}
+            masterMonitorEnabled={masterMonitorEnabled}
+            outputRoutingSupported={audioRoutingCaps.supported}
+            canPickAudioOutput={audioRoutingCaps.canSelectPrompt}
+            audioOutputError={audioOutputError}
             onStartMic={() => void ensureMicAttached(selectedAudioDeviceId || undefined)}
             onToggleTestTone={() => void handleToggleTestTone()}
             onChangeMasterGain={setAudioGain}
             onToggleMasterMute={() => setAudioMuted((v) => !v)}
+            onToggleMasterMonitor={handleToggleMasterMonitor}
+            onSelectAudioOutput={(id) => void handleSelectAudioOutput(id)}
+            onPickAudioOutput={() => void handlePickAudioOutput()}
+            onRefreshDevices={() => void refreshDevices()}
             onUpdateTrackSettings={handleUpdateTrackSettings}
             onUpdateTrackFilters={handleUpdateTrackFilters}
           />
@@ -1840,7 +3134,15 @@ export default function App() {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0c0c12]">
           <RecordingsView
             assets={recordedAssets}
+            autoSaveToDevice={autoSaveToDevice}
+            outputFolder={outputFolder}
+            folderPickerSupported={folderPickerSupported}
+            folderFeedback={folderFeedback}
+            onToggleAutoSave={handleToggleAutoSave}
+            onPickOutputFolder={() => void handlePickOutputFolder()}
+            onResetOutputFolder={() => void handleResetOutputFolder()}
             onDelete={handleDeleteAsset}
+            onUpdateNotes={handleUpdateAssetNotes}
             onGoToStudio={() => setActiveTab('studio')}
           />
         </div>
@@ -1864,6 +3166,55 @@ export default function App() {
         open={addSourceOpen}
         onClose={() => setAddSourceOpen(false)}
         onAdd={handleAddSource}
+      />
+
+      <StatsDock
+        open={statsOpen}
+        onClose={() => setStatsOpen(false)}
+        measuredFps={measuredFps}
+        targetFps={fpsPreset}
+        outputWidth={outputWidth}
+        outputHeight={outputHeight}
+        isRecording={isRecording}
+        isRecordingPaused={isRecordingPaused}
+        recordingSeconds={recordingSeconds}
+        recordedBytes={recordedBytes}
+        replayStatus={replayStatus}
+        streamState={streamState}
+        scenesCount={activeCollection.scenes.length}
+        sourcesCount={programScene.sources.length}
+        glRendererName={glRendererName}
+      />
+
+      <HotkeysModal
+        open={hotkeysOpen}
+        enabled={hotkeysEnabled}
+        onToggleEnabled={() => setHotkeysEnabled((v) => !v)}
+        onClose={() => setHotkeysOpen(false)}
+      />
+
+      <CloudDataModal
+        open={cloudModalOpen}
+        onClose={() => setCloudModalOpen(false)}
+        user={firebaseUser}
+        authReady={authReady}
+        syncState={cloudSyncState}
+        syncError={cloudSyncError}
+        lastSyncedAtMs={lastSyncedAtMs}
+        collectionsCount={collections.length}
+        recordingsLocalCount={recordedAssets.filter((a) => Boolean(a.url)).length}
+        recordingsCloudCount={
+          recordedAssets.filter((a) => a.storageState === 'synced' || a.storageState === 'cloud_only')
+            .length
+        }
+        changelog={changelog}
+        onSignIn={handleCloudSignIn}
+        onSignOut={handleCloudSignOut}
+        onSaveNow={handleCloudSaveNow}
+        onReloadFromCloud={handleReloadFromCloud}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
+        onDeleteLogEntry={handleDeleteLogEntry}
       />
     </div>
   );

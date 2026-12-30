@@ -25,7 +25,7 @@ export function MobileBottomNav({
   return (
     <nav
       aria-label="Navigation mobile"
-      className="fixed bottom-0 left-0 right-0 z-30 grid h-14 grid-cols-5 border-t border-[#232336] bg-[#11111a]/95 backdrop-blur-md md:hidden"
+      className="fixed bottom-0 left-0 right-0 z-30 grid h-14 grid-cols-5 border-t border-[#232336] bg-[#11111a]/95 backdrop-blur-md md:hidden land-short:hidden"
     >
       {items.map((item) => {
         const Icon = item.icon;

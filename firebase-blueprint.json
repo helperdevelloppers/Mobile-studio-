@@ -1,0 +1,323 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil propriétaire de l'utilisateur Studio Mobile (strictement privé).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase Auth du propriétaire."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Nom affiché dans l'interface."
+        },
+        "photoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "URL de photo de profil optionnelle."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de création."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de dernière mise à jour."
+        }
+      },
+      "required": ["ownerId", "displayName", "createdAt", "updatedAt"]
+    },
+    "SceneCollectionDoc": {
+      "title": "SceneCollectionDoc",
+      "description": "Collection de scènes, sources, dispositions et transformations sauvegardée.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "activeSceneId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scenes": {
+          "type": "array",
+          "description": "Liste bornée de scènes et de leurs sources (max 30 scènes)."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Horodatage client ms pour comparer la fraîcheur locale/cloud."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "id", "name", "activeSceneId", "scenes", "updatedAtMs", "createdAt", "updatedAt"]
+    },
+    "StudioSettingsDoc": {
+      "title": "StudioSettingsDoc",
+      "description": "Réglages généraux du studio, dispositions, transitions, audio et profil stream sans secrets.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeCollectionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studioMode": {
+          "type": "string",
+          "enum": ["simple", "studio", "multiview"]
+        },
+        "orientation": {
+          "type": "string",
+          "enum": ["landscape", "portrait"]
+        },
+        "resolution": {
+          "type": "string",
+          "enum": ["360p", "720p", "1080p"]
+        },
+        "fpsPreset": {
+          "type": "number"
+        },
+        "bitrate": {
+          "type": "number"
+        },
+        "showGuides": {
+          "type": "boolean"
+        },
+        "replayWindowSec": {
+          "type": "number"
+        },
+        "hotkeysEnabled": {
+          "type": "boolean"
+        },
+        "selectedAudioOutputId": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "masterMonitorEnabled": {
+          "type": "boolean"
+        },
+        "transitionConfig": {
+          "type": "object"
+        },
+        "audioTracksSettings": {
+          "type": "object"
+        },
+        "streamProfile": {
+          "type": "object",
+          "description": "Configuration de diffusion hors clés secrètes (streamKey et whipToken exclus)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "activeCollectionId",
+        "studioMode",
+        "orientation",
+        "resolution",
+        "fpsPreset",
+        "bitrate",
+        "showGuides",
+        "replayWindowSec",
+        "hotkeysEnabled",
+        "selectedAudioOutputId",
+        "masterMonitorEnabled",
+        "transitionConfig",
+        "audioTracksSettings",
+        "streamProfile",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RecordingMetaDoc": {
+      "title": "RecordingMetaDoc",
+      "description": "Métadonnées d'un enregistrement vidéo, clip Replay Buffer ou capture PNG (les blobs restent en local dans IndexedDB).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["video", "image"]
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "fps": {
+          "type": "number"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "formatLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "kind",
+        "filename",
+        "sizeBytes",
+        "durationSec",
+        "width",
+        "height",
+        "fps",
+        "mimeType",
+        "formatLabel",
+        "notes",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChangeLogDoc": {
+      "title": "ChangeLogDoc",
+      "description": "Entrée du journal des modifications (scènes, dispositions, réglages, audio, enregistrements).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["scene", "layout", "settings", "audio", "recording", "stream"]
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "id", "category", "action", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil utilisateur privé du propriétaire du studio."
+    },
+    "/users/{userId}/collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/SceneCollectionDoc" },
+      "description": "Collections de scènes, sources, filtres vidéo et dispositions sauvegardées."
+    },
+    "/users/{userId}/settings/{settingsId}": {
+      "schema": { "$ref": "#/entities/StudioSettingsDoc" },
+      "description": "Paramètres globaux du studio (doc unique 'studio')."
+    },
+    "/users/{userId}/recordings/{recordingId}": {
+      "schema": { "$ref": "#/entities/RecordingMetaDoc" },
+      "description": "Historique et notes des enregistrements vidéo, Replay Buffer et captures PNG."
+    },
+    "/users/{userId}/changelog/{entryId}": {
+      "schema": { "$ref": "#/entities/ChangeLogDoc" },
+      "description": "Journal immuable des modifications effectuées dans le studio."
+    }
+  }
+}
