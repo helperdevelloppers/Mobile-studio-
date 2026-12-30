@@ -831,9 +831,9 @@ export class SceneCompositor {
     ctx.globalAlpha = 1;
     ctx.clearRect(0, 0, width, height);
 
-    if (cfg.type === 'fade') {
+    if (cfg.type === 'fade' || cfg.type === 'dissolve') {
       ctx.drawImage(this.fromCanvas, 0, 0);
-      ctx.globalAlpha = eased;
+      ctx.globalAlpha = cfg.type === 'dissolve' ? Math.pow(eased, 0.85) : eased;
       ctx.drawImage(this.toCanvas, 0, 0);
       ctx.globalAlpha = 1;
     } else if (cfg.type === 'dip_color') {
@@ -848,10 +848,35 @@ export class SceneCompositor {
         ctx.fillStyle = hexToRgba(cfg.dipColorHex, 1 - k);
         ctx.fillRect(0, 0, width, height);
       }
-    } else if (cfg.type === 'slide') {
+    } else if (cfg.type === 'slide' || cfg.type === 'push') {
       const off = this.directionOffsets(cfg.direction, eased, width, height);
-      ctx.drawImage(this.fromCanvas, off.fromX, off.fromY);
-      ctx.drawImage(this.toCanvas, off.toX, off.toY);
+      if (cfg.type === 'push') {
+        ctx.save();
+        ctx.globalAlpha = 1 - eased * 0.25;
+        ctx.drawImage(this.fromCanvas, off.fromX * 0.85, off.fromY * 0.85);
+        ctx.restore();
+        ctx.drawImage(this.toCanvas, off.toX, off.toY);
+      } else {
+        ctx.drawImage(this.fromCanvas, off.fromX, off.fromY);
+        ctx.drawImage(this.toCanvas, off.toX, off.toY);
+      }
+    } else if (cfg.type === 'zoom') {
+      const fromScale = 1 + eased * 0.22;
+      const toScale = 0.82 + eased * 0.18;
+      ctx.save();
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(fromScale, fromScale);
+      ctx.globalAlpha = 1 - eased;
+      ctx.drawImage(this.fromCanvas, -width / 2, -height / 2);
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(toScale, toScale);
+      ctx.globalAlpha = eased;
+      ctx.drawImage(this.toCanvas, -width / 2, -height / 2);
+      ctx.restore();
+      ctx.globalAlpha = 1;
     } else if (cfg.type === 'wipe') {
       ctx.drawImage(this.fromCanvas, 0, 0);
       ctx.save();
@@ -1099,12 +1124,12 @@ export class SceneCompositor {
     }
 
     if (source.type === 'text') {
-      this.drawTextSource(ctx, source, boxW, boxH, canvasH);
+      this.drawTextSource(ctx, source, boxW, boxH, canvasH, now);
       return;
     }
 
     if (source.type === 'browser' && source.browserMode !== 'tab_capture') {
-      this.drawBrowserCard(ctx, source, boxW, boxH);
+      this.drawBrowserCard(ctx, source, boxW, boxH, now);
       return;
     }
 
@@ -1229,13 +1254,54 @@ export class SceneCompositor {
     ctx.restore();
   }
 
+  private formatLiveTimerText(source: StudioSource): string | null {
+    const cfg = source.timerConfig;
+    if (!cfg) return null;
+    if (cfg.mode === 'clock') {
+      const nowStr = new Date().toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      return cfg.prefix ? `${cfg.prefix} ${nowStr}` : nowStr;
+    }
+    const elapsed = cfg.running
+      ? cfg.accumulatedMs + Math.max(0, Date.now() - cfg.startedAtMs)
+      : cfg.accumulatedMs;
+    const ms =
+      cfg.mode === 'countdown' ? Math.max(0, cfg.targetDurationMs - elapsed) : Math.max(0, elapsed);
+    const totalSec = Math.floor(ms / 1000);
+    const hours = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    const formatted =
+      hours > 0
+        ? `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+        : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    return cfg.prefix ? `${cfg.prefix} ${formatted}` : formatted;
+  }
+
   private drawTextSource(
     ctx: CanvasRenderingContext2D,
     source: StudioSource,
     boxW: number,
     boxH: number,
-    canvasH: number
+    canvasH: number,
+    now: number
   ) {
+    const anim = source.animationMode ?? 'none';
+    const wallElapsed = (now - (source.animationStartedAtMs ?? this.startTime)) / 1000;
+    ctx.save();
+    if (anim === 'pulse') {
+      const s = 1 + Math.sin(wallElapsed * 3.5) * 0.035;
+      ctx.scale(s, s);
+    } else if (anim === 'slide_in') {
+      const k = Math.min(1, Math.max(0, (Date.now() - (source.animationStartedAtMs ?? Date.now())) / 550));
+      const slide = (1 - easeInOutCubic(k)) * -boxW * 0.45;
+      ctx.translate(slide, 0);
+      ctx.globalAlpha *= k;
+    }
+
     const bgOpacity = source.bgOpacity ?? 0;
     if (bgOpacity > 0) {
       ctx.fillStyle = hexToRgba(source.bgColor ?? '#0e1014', bgOpacity);
@@ -1250,10 +1316,38 @@ export class SceneCompositor {
     const align = source.textAlign ?? 'center';
     ctx.textAlign = align;
 
-    const lines = (source.textContent ?? '').split('\n');
+    const liveText = this.formatLiveTimerText(source) ?? (source.textContent ?? '');
+    const lines = liveText.split('\n');
     const lineHeight = fontSize * 1.22;
-    const startY = -((lines.length - 1) * lineHeight) / 2;
     const padX = Math.max(8, boxW * 0.04);
+
+    if (anim === 'ticker') {
+      const singleLine = lines.join('   •   ');
+      const textW = Math.max(boxW * 0.6, ctx.measureText(singleLine).width);
+      const travel = boxW + textW;
+      const offset = ((now - this.startTime) * 0.095) % travel;
+      ctx.textAlign = 'left';
+      const xPos = boxW / 2 - offset;
+      const outlineW = source.outlineWidth ?? 0;
+      if (outlineW > 0) {
+        ctx.strokeStyle = source.outlineColor ?? '#000000';
+        ctx.lineWidth = outlineW * scale * 2;
+        ctx.lineJoin = 'round';
+        ctx.strokeText(singleLine, xPos, 0);
+      }
+      ctx.fillStyle = source.textColor ?? '#f8fafc';
+      ctx.fillText(singleLine, xPos, 0);
+      ctx.restore();
+      return;
+    }
+
+    let startY = -((lines.length - 1) * lineHeight) / 2;
+    if (anim === 'credits') {
+      const totalH = lines.length * lineHeight + boxH;
+      const scroll = ((now - this.startTime) * 0.045) % Math.max(120, totalH);
+      startY = boxH / 2 - scroll;
+    }
+
     const x = align === 'left' ? -boxW / 2 + padX : align === 'right' ? boxW / 2 - padX : 0;
 
     for (let i = 0; i < lines.length; i++) {
@@ -1268,14 +1362,27 @@ export class SceneCompositor {
       ctx.fillStyle = source.textColor ?? '#f8fafc';
       ctx.fillText(lines[i], x, y, boxW - padX * 2);
     }
+    ctx.restore();
   }
 
   private drawBrowserCard(
     ctx: CanvasRenderingContext2D,
     source: StudioSource,
     boxW: number,
-    boxH: number
+    boxH: number,
+    now: number
   ) {
+    const anim = source.animationMode ?? 'none';
+    ctx.save();
+    if (anim === 'slide_in') {
+      const k = Math.min(1, Math.max(0, (Date.now() - (source.animationStartedAtMs ?? Date.now())) / 550));
+      ctx.translate((1 - easeInOutCubic(k)) * -boxW * 0.4, 0);
+      ctx.globalAlpha *= k;
+    } else if (anim === 'pulse') {
+      const s = 1 + Math.sin(((now - this.startTime) / 1000) * 3.2) * 0.025;
+      ctx.scale(s, s);
+    }
+
     ctx.fillStyle = hexToRgba(source.bgColor ?? '#151921', 0.94);
     this.roundRect(ctx, -boxW / 2, -boxH / 2, boxW, boxH, Math.min(18, boxH * 0.08));
     ctx.fill();
@@ -1293,6 +1400,7 @@ export class SceneCompositor {
     ctx.fillStyle = 'rgba(232, 237, 245, 0.72)';
     ctx.font = `400 ${subSize}px "DM Sans", system-ui, sans-serif`;
     ctx.fillText(source.browserSubtitle || source.browserUrl || 'Carte HTML locale intégrée', 0, titleSize * 0.75, boxW * 0.86);
+    ctx.restore();
   }
 
   private roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {

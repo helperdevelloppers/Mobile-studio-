@@ -11,6 +11,7 @@ import {
   Keyboard,
   Layers,
   Menu,
+  Puzzle,
   QrCode,
   Radio,
   Settings,
@@ -31,6 +32,7 @@ interface HeaderMenuProps {
   isStreaming: boolean;
   recordingsCount: number;
   wifiCamerasCount?: number;
+  pluginsActiveCount?: number;
   statsOpen: boolean;
   cloudSyncState?: 'local' | 'syncing' | 'synced' | 'error';
   onSelectTab: (tab: AppTab) => void;
@@ -49,6 +51,7 @@ const ACTIVE_TAB_LABELS: Record<AppTab, string> = {
   stream: 'Stream',
   recordings: 'Enreg.',
   android: 'Android',
+  plugins: 'Plugins',
 };
 
 export function HeaderMenu({
@@ -59,6 +62,7 @@ export function HeaderMenu({
   isStreaming,
   recordingsCount,
   wifiCamerasCount = 0,
+  pluginsActiveCount = 0,
   statsOpen,
   cloudSyncState = 'local',
   onSelectTab,
@@ -168,6 +172,15 @@ export function HeaderMenu({
       active: activeTab === 'recordings',
       badge: recordingsCount > 0 ? String(recordingsCount) : undefined,
       onClick: () => onSelectTab('recordings'),
+    },
+    {
+      id: 'plugins',
+      label: 'Plugins & Extensions',
+      description: 'Gestionnaire, boutique, import ZIP et API',
+      icon: Puzzle,
+      active: activeTab === 'plugins',
+      badge: pluginsActiveCount > 0 ? String(pluginsActiveCount) : undefined,
+      onClick: () => onSelectTab('plugins'),
     },
     {
       id: 'android',

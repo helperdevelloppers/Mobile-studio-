@@ -124,7 +124,7 @@ export function TransitionPanel({
         </div>
       )}
 
-      {(config.type === 'slide' || config.type === 'wipe') && (
+      {(config.type === 'slide' || config.type === 'push' || config.type === 'wipe') && (
         <div className="space-y-2 border-t border-[#252b38] pt-3">
           <span className="block text-xs text-[#9aa5b8]">Direction</span>
           <div className="grid grid-cols-4 gap-1.5">

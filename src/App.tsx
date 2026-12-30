@@ -74,12 +74,16 @@ import { HeaderMenu } from './components/HeaderMenu';
 import { HotkeysModal } from './components/HotkeysModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { MulticamWifiView } from './components/MulticamWifiView';
+import { PluginsView } from './components/PluginsView';
 import { RecordingsView } from './components/RecordingsView';
 import { RemoteCameraView } from './components/RemoteCameraView';
 import { StatsDock } from './components/StatsDock';
 import { StreamingView } from './components/StreamingView';
 import { StudioTutorialOverlay } from './components/StudioTutorialOverlay';
 import { StudioWorkspace, type InspectorTab } from './components/StudioWorkspace';
+import { PluginManager } from './core/PluginManager';
+import type { CameraControlHardwareInfo, PluginHostBridge } from './core/types';
+import { BUILTIN_PLUGINS } from './plugins';
 import { MulticamDirectorClient } from './engine/MulticamSignaling';
 import {
   generateRoomCode,
@@ -122,9 +126,11 @@ import type {
 import {
   INITIAL_STREAM_CONFIG,
   INITIAL_STREAM_STATE,
+  STREAM_PLATFORM_PRESETS,
   type StreamConfig,
   type StreamRuntimeState,
 } from './types/streaming';
+import { getVideoFilters } from './types/videoFilters';
 import {
   DEFAULT_TRANSITION_CONFIG,
   type StudioMode,
@@ -3351,6 +3357,364 @@ function StudioMainApp() {
     []
   );
 
+  // --- Advanced Plugin System (modular core + 13 built-ins + external ZIP/JSON isolation) ---
+  const [pluginManager] = useState(() => new PluginManager(BUILTIN_PLUGINS));
+  const [pluginRevision, setPluginRevision] = useState(0);
+  const [requestedPluginId, setRequestedPluginId] = useState<string | null>(null);
+
+  const getActiveCameraTrack = useCallback((): {
+    source: (typeof activeScene.sources)[number] | null;
+    track: MediaStreamTrack | null;
+  } => {
+    const selected = activeScene.sources.find(
+      (s) => s.id === selectedSourceId && (s.type === 'camera' || s.type === 'uvc_camera')
+    );
+    const camSource =
+      selected ??
+      activeScene.sources.find((s) => s.type === 'camera' || s.type === 'uvc_camera') ??
+      null;
+    if (!camSource) return { source: null, track: null };
+    const runtime = registryRef.current.get(camSource.id);
+    const track = runtime?.stream?.getVideoTracks()[0] ?? null;
+    return { source: camSource, track };
+  }, [activeScene.sources, selectedSourceId]);
+
+  const liveHostSnapshot: PluginHostBridge = {
+    getScenes: () => activeCollection.scenes,
+    getActiveScene: () => activeScene,
+    getProgramSceneId: () => programScene.id,
+    getPreviewSceneId: () => previewScene.id,
+    getSelectedSource: () => activeScene.sources.find((s) => s.id === selectedSourceId) ?? null,
+    selectScenePreview: (sceneId) => {
+      handleSelectScene(sceneId);
+    },
+    takeSceneLive: (sceneId) => {
+      handleTakeSceneDirect(sceneId);
+    },
+    addSourceToActiveScene: (source, options) => {
+      mutateActiveScene((scn) => ({
+        ...scn,
+        sources: options?.sendToBack ? [source, ...scn.sources] : [...scn.sources, source],
+      }));
+      setSelectedSourceId(source.id);
+      setShowTestCard(false);
+    },
+    updateSource: (sourceId, patch) => {
+      handleUpdateSource(sourceId, patch);
+    },
+    deleteSource: (sourceId) => {
+      handleDeleteSource(sourceId);
+    },
+    moveSourceOrder: (sourceId, delta) => {
+      handleMoveSourceOrder(sourceId, delta);
+    },
+    selectSource: (sourceId) => {
+      setSelectedSourceId(sourceId);
+    },
+    loadSourceImageFile: (sourceId, file) => handleLoadImageFile(sourceId, file),
+    loadSourceVideoFile: (sourceId, file) => handleLoadVideoFile(sourceId, file),
+    loadNetworkStream: (source, url) => handleLoadNetworkStream(source, url),
+    startCameraSource: (source) => handleStartCameraSource(source),
+    openInspector: (tab) => {
+      openInspectorAt(tab);
+    },
+    openAppTab: (tab) => {
+      setActiveTab(tab);
+    },
+    openMultiview: () => {
+      setActiveTab('studio');
+      setStudioMode('multiview');
+    },
+    getMasterAudio: () => ({
+      gain: audioGain,
+      muted: audioMuted,
+      micActive,
+      testToneEnabled,
+    }),
+    getMasterAudioMetrics: () => audioMetrics,
+    getMasterFrequencyData: () => audioEngineRef.current?.getMasterFrequencyData() ?? null,
+    getAudioSampleRate: () => audioSampleRate,
+    setMasterGain: (gain) => {
+      setAudioGain(Math.max(0, Math.min(2, gain)));
+    },
+    setMasterMuted: (muted) => {
+      setAudioMuted(muted);
+    },
+    getMicFilters: () =>
+      (audioTracksSettings.mic ?? createDefaultTrackSettings('mic', 'Microphone')).filters,
+    updateMicFilters: (patch) => {
+      const current = audioTracksSettings.mic ?? createDefaultTrackSettings('mic', 'Microphone');
+      handleUpdateTrackFilters('mic', { ...current.filters, ...patch });
+    },
+    startMicrophone: () => ensureMicAttached(selectedAudioDeviceId || undefined),
+    getTransitionConfig: () => transitionConfig,
+    updateTransitionConfig: (patch) => {
+      setTransitionConfig((prev) => ({ ...prev, ...patch }));
+    },
+    triggerCut: () => {
+      handleTriggerCut();
+    },
+    triggerTransition: () => {
+      handleTriggerTransition();
+    },
+    setManualTransitionProgress: (progress) => {
+      compositorRef.current?.setManualTransitionProgress(
+        programScene.id,
+        previewScene.id,
+        transitionConfig,
+        progress
+      );
+    },
+    canTransition: () => canTransition,
+    updateSelectedSourceFilters: (patch) => {
+      if (!selectedSourceId) {
+        return { ok: false, error: 'Sélectionnez d’abord une source dans le Studio.' };
+      }
+      const target = activeScene.sources.find((s) => s.id === selectedSourceId);
+      if (!target) {
+        return { ok: false, error: 'Source sélectionnée introuvable dans la scène active.' };
+      }
+      handleUpdateSource(target.id, {
+        videoFilters: { ...getVideoFilters(target.videoFilters), ...patch },
+      });
+      return { ok: true };
+    },
+    updateSourceFiltersById: (sourceId, patch) => {
+      const target = activeScene.sources.find((s) => s.id === sourceId);
+      if (!target) {
+        return { ok: false, error: 'Source cible introuvable dans la scène active.' };
+      }
+      handleUpdateSource(target.id, {
+        videoFilters: { ...getVideoFilters(target.videoFilters), ...patch },
+      });
+      return { ok: true };
+    },
+    listVideoDevices: () => devices.videoInputs,
+    getActiveCameraHardware: (): CameraControlHardwareInfo => {
+      const { source, track } = getActiveCameraTrack();
+      if (!source || !track) {
+        return {
+          available: false,
+          sourceId: source?.id ?? null,
+          sourceName: source?.name ?? null,
+          deviceLabel: null,
+          facing: source?.facing ?? null,
+          capabilities: {},
+          settings: {},
+        };
+      }
+      const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
+      const sets = (track.getSettings?.() ?? {}) as Record<string, unknown>;
+      const numRange = (v: unknown) => {
+        if (!v || typeof v !== 'object') return undefined;
+        const r = v as { min?: number; max?: number; step?: number };
+        if (typeof r.min !== 'number' || typeof r.max !== 'number') return undefined;
+        return { min: r.min, max: r.max, step: typeof r.step === 'number' ? r.step : 0.1 };
+      };
+      return {
+        available: true,
+        sourceId: source.id,
+        sourceName: source.name,
+        deviceLabel: track.label || source.name,
+        facing: source.facing ?? null,
+        capabilities: {
+          zoom: numRange(caps.zoom),
+          focusMode: Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : undefined,
+          focusDistance: numRange(caps.focusDistance),
+          exposureMode: Array.isArray(caps.exposureMode) ? (caps.exposureMode as string[]) : undefined,
+          exposureCompensation: numRange(caps.exposureCompensation),
+          whiteBalanceMode: Array.isArray(caps.whiteBalanceMode)
+            ? (caps.whiteBalanceMode as string[])
+            : undefined,
+          colorTemperature: numRange(caps.colorTemperature),
+          torch: typeof caps.torch === 'boolean' ? caps.torch : undefined,
+        },
+        settings: {
+          zoom: typeof sets.zoom === 'number' ? sets.zoom : undefined,
+          focusMode: typeof sets.focusMode === 'string' ? sets.focusMode : undefined,
+          focusDistance: typeof sets.focusDistance === 'number' ? sets.focusDistance : undefined,
+          exposureMode: typeof sets.exposureMode === 'string' ? sets.exposureMode : undefined,
+          exposureCompensation:
+            typeof sets.exposureCompensation === 'number' ? sets.exposureCompensation : undefined,
+          whiteBalanceMode:
+            typeof sets.whiteBalanceMode === 'string' ? sets.whiteBalanceMode : undefined,
+          colorTemperature:
+            typeof sets.colorTemperature === 'number' ? sets.colorTemperature : undefined,
+          torch: typeof sets.torch === 'boolean' ? sets.torch : undefined,
+        },
+      };
+    },
+    applyActiveCameraConstraints: async (patch) => {
+      const { track } = getActiveCameraTrack();
+      if (!track?.applyConstraints) {
+        return { ok: false, error: 'Aucune piste vidéo active prenant en charge applyConstraints.' };
+      }
+      const cleanPatch = Object.fromEntries(
+        Object.entries(patch).filter(([, v]) => v !== undefined)
+      ) as MediaTrackConstraintSet;
+      try {
+        await track.applyConstraints({
+          advanced: [cleanPatch],
+        });
+        return { ok: true };
+      } catch (err) {
+        try {
+          await track.applyConstraints(cleanPatch);
+          return { ok: true };
+        } catch (err2) {
+          return {
+            ok: false,
+            error:
+              err2 instanceof Error
+                ? err2.message
+                : err instanceof Error
+                ? err.message
+                : 'Contrainte refusée par ce capteur.',
+          };
+        }
+      }
+    },
+    getRecordingSettings: () => ({
+      isRecording,
+      isRecordingPaused,
+      recordingSeconds,
+      recordedBytes,
+      recordingError,
+      orientation,
+      resolution,
+      fps: fpsPreset,
+      bitrate,
+      selectedMimeType,
+      supportedCodecs,
+    }),
+    updateRecordingSettings: (patch) => {
+      if (isRecording) return;
+      if (patch.orientation) setOrientation(patch.orientation);
+      if (patch.resolution) setResolution(patch.resolution);
+      if (patch.fps) setFpsPreset(patch.fps);
+      if (patch.bitrate) setBitrate(patch.bitrate);
+      if (patch.mimeType !== undefined) setSelectedMimeType(patch.mimeType);
+    },
+    toggleRecording: () => {
+      handleToggleRecord();
+    },
+    togglePauseRecording: () => {
+      handleTogglePauseRecord();
+    },
+    captureSnapshot: () => handleCaptureSnapshot(),
+    getAllRecordings: () => recordedAssets,
+    getReplayState: () => replayStatus,
+    setReplayWindowSec: (sec) => {
+      setReplayWindowSec(sec);
+    },
+    toggleReplayBuffer: () => {
+      handleToggleReplayBuffer();
+    },
+    saveReplayClip: () => {
+      handleSaveReplay();
+    },
+    getVideoRecordings: () => recordedAssets.filter((a) => a.kind === 'video'),
+    getWifiCameras: () => remoteCameras,
+    addWifiCameraToActiveScene: (cameraId) => {
+      const cam = remoteCameras.find((c) => c.id === cameraId);
+      if (cam) handleAddWifiCameraToActiveScene(cam);
+    },
+    getStreamConfig: () => streamConfig,
+    getStreamState: () => streamState,
+    updateStreamConfig: (patch) => {
+      setStreamConfig((prev) => ({ ...prev, ...patch }));
+    },
+    setStreamPlatform: (platform) => {
+      const preset = STREAM_PLATFORM_PRESETS.find((p) => p.id === platform);
+      setStreamConfig((prev) => ({
+        ...prev,
+        platform,
+        rtmpUrl: preset ? preset.ingestUrl : prev.rtmpUrl,
+      }));
+    },
+    toggleStreaming: () => handleToggleStream(),
+    getAvailableCommands: () => pluginManager.getCommands(),
+    openPluginPanel: (pluginId) => {
+      setRequestedPluginId(pluginId);
+      setActiveTab('plugins');
+    },
+  };
+
+  const pluginHostRef = useRef<PluginHostBridge>(liveHostSnapshot);
+  pluginHostRef.current = liveHostSnapshot;
+
+  const [pluginHostProxy] = useState<PluginHostBridge>(() => ({
+    getScenes: () => pluginHostRef.current.getScenes(),
+    getActiveScene: () => pluginHostRef.current.getActiveScene(),
+    getProgramSceneId: () => pluginHostRef.current.getProgramSceneId(),
+    getPreviewSceneId: () => pluginHostRef.current.getPreviewSceneId(),
+    getSelectedSource: () => pluginHostRef.current.getSelectedSource(),
+    selectScenePreview: (id) => pluginHostRef.current.selectScenePreview(id),
+    takeSceneLive: (id) => pluginHostRef.current.takeSceneLive(id),
+    addSourceToActiveScene: (src, opts) => pluginHostRef.current.addSourceToActiveScene(src, opts),
+    updateSource: (id, patch) => pluginHostRef.current.updateSource(id, patch),
+    deleteSource: (id) => pluginHostRef.current.deleteSource(id),
+    moveSourceOrder: (id, delta) => pluginHostRef.current.moveSourceOrder(id, delta),
+    selectSource: (id) => pluginHostRef.current.selectSource(id),
+    loadSourceImageFile: (id, file) => pluginHostRef.current.loadSourceImageFile(id, file),
+    loadSourceVideoFile: (id, file) => pluginHostRef.current.loadSourceVideoFile(id, file),
+    loadNetworkStream: (src, url) => pluginHostRef.current.loadNetworkStream(src, url),
+    startCameraSource: (src) => pluginHostRef.current.startCameraSource(src),
+    openInspector: (tab) => pluginHostRef.current.openInspector(tab),
+    openAppTab: (tab) => pluginHostRef.current.openAppTab(tab),
+    openMultiview: () => pluginHostRef.current.openMultiview(),
+    getMasterAudio: () => pluginHostRef.current.getMasterAudio(),
+    getMasterAudioMetrics: () => pluginHostRef.current.getMasterAudioMetrics(),
+    getMasterFrequencyData: () => pluginHostRef.current.getMasterFrequencyData(),
+    getAudioSampleRate: () => pluginHostRef.current.getAudioSampleRate(),
+    setMasterGain: (g) => pluginHostRef.current.setMasterGain(g),
+    setMasterMuted: (m) => pluginHostRef.current.setMasterMuted(m),
+    getMicFilters: () => pluginHostRef.current.getMicFilters(),
+    updateMicFilters: (p) => pluginHostRef.current.updateMicFilters(p),
+    startMicrophone: () => pluginHostRef.current.startMicrophone(),
+    getTransitionConfig: () => pluginHostRef.current.getTransitionConfig(),
+    updateTransitionConfig: (p) => pluginHostRef.current.updateTransitionConfig(p),
+    triggerCut: () => pluginHostRef.current.triggerCut(),
+    triggerTransition: () => pluginHostRef.current.triggerTransition(),
+    setManualTransitionProgress: (p) => pluginHostRef.current.setManualTransitionProgress(p),
+    canTransition: () => pluginHostRef.current.canTransition(),
+    updateSelectedSourceFilters: (p) => pluginHostRef.current.updateSelectedSourceFilters(p),
+    updateSourceFiltersById: (id, p) => pluginHostRef.current.updateSourceFiltersById(id, p),
+    listVideoDevices: () => pluginHostRef.current.listVideoDevices(),
+    getActiveCameraHardware: () => pluginHostRef.current.getActiveCameraHardware(),
+    applyActiveCameraConstraints: (p) => pluginHostRef.current.applyActiveCameraConstraints(p),
+    getRecordingSettings: () => pluginHostRef.current.getRecordingSettings(),
+    updateRecordingSettings: (p) => pluginHostRef.current.updateRecordingSettings(p),
+    toggleRecording: () => pluginHostRef.current.toggleRecording(),
+    togglePauseRecording: () => pluginHostRef.current.togglePauseRecording(),
+    captureSnapshot: () => pluginHostRef.current.captureSnapshot(),
+    getAllRecordings: () => pluginHostRef.current.getAllRecordings(),
+    getReplayState: () => pluginHostRef.current.getReplayState(),
+    setReplayWindowSec: (s) => pluginHostRef.current.setReplayWindowSec(s),
+    toggleReplayBuffer: () => pluginHostRef.current.toggleReplayBuffer(),
+    saveReplayClip: () => pluginHostRef.current.saveReplayClip(),
+    getVideoRecordings: () => pluginHostRef.current.getVideoRecordings(),
+    getWifiCameras: () => pluginHostRef.current.getWifiCameras(),
+    addWifiCameraToActiveScene: (id) => pluginHostRef.current.addWifiCameraToActiveScene(id),
+    getStreamConfig: () => pluginHostRef.current.getStreamConfig(),
+    getStreamState: () => pluginHostRef.current.getStreamState(),
+    updateStreamConfig: (p) => pluginHostRef.current.updateStreamConfig(p),
+    setStreamPlatform: (p) => pluginHostRef.current.setStreamPlatform(p),
+    toggleStreaming: () => pluginHostRef.current.toggleStreaming(),
+    getAvailableCommands: () => pluginHostRef.current.getAvailableCommands(),
+    openPluginPanel: (id) => pluginHostRef.current.openPluginPanel(id),
+  }));
+
+  useEffect(() => {
+    const unsubscribe = pluginManager.subscribe(() => {
+      setPluginRevision((r) => r + 1);
+    });
+    pluginManager.attachHost(pluginHostProxy);
+    return unsubscribe;
+  }, [pluginManager, pluginHostProxy]);
+
+  const pluginsActiveCount = pluginManager.getActiveCount();
+
   return (
     <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0c0c12] text-[#f4f4f8]">
       {/* Top Broadcast Header */}
@@ -3364,6 +3728,7 @@ function StudioMainApp() {
             isStreaming={isStreaming}
             recordingsCount={recordedAssets.length}
             wifiCamerasCount={remoteCameras.length}
+            pluginsActiveCount={pluginsActiveCount}
             statsOpen={statsOpen}
             cloudSyncState={cloudSyncState}
             onSelectTab={handleSelectSidebarTab}
@@ -3553,6 +3918,8 @@ function StudioMainApp() {
             onOpenMixerTab={() => setActiveTab('mixer')}
             onOpenWifiMulticam={() => setActiveTab('multicam')}
             wifiCamerasCount={remoteCameras.length}
+            onOpenPlugins={() => setActiveTab('plugins')}
+            pluginsActiveCount={pluginsActiveCount}
             onToggleTrackMute={handleToggleTrackMute}
             onChangeTrackVolume={handleChangeTrackVolume}
             transitionConfig={transitionConfig}
@@ -3706,6 +4073,19 @@ function StudioMainApp() {
             onDelete={handleDeleteAsset}
             onUpdateNotes={handleUpdateAssetNotes}
             onGoToStudio={() => setActiveTab('studio')}
+          />
+        </div>
+      )}
+
+      {activeTab === 'plugins' && (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#0c0c12]">
+          <PluginsView
+            manager={pluginManager}
+            host={pluginHostProxy}
+            revision={pluginRevision}
+            requestedPluginId={requestedPluginId}
+            onClearRequestedPlugin={() => setRequestedPluginId(null)}
+            onBackToStudio={() => setActiveTab('studio')}
           />
         </div>
       )}

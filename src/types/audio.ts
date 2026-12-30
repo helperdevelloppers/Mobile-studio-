@@ -39,11 +39,35 @@ export interface LimiterConfig {
   releaseMs: number; // 20..250
 }
 
+export const EQ_10_FREQUENCIES = [
+  31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
+] as const;
+
+export const EQ_10_LABELS = [
+  '31',
+  '62',
+  '125',
+  '250',
+  '500',
+  '1k',
+  '2k',
+  '4k',
+  '8k',
+  '16k',
+] as const;
+
 export interface EqualizerConfig {
   enabled: boolean;
   lowDb: number; // -12..+12 (120 Hz shelf)
   midDb: number; // -12..+12 (1000 Hz peaking)
   highDb: number; // -12..+12 (6000 Hz shelf)
+  /** Real 10-band graphic EQ gains (-12..+12 dB at EQ_10_FREQUENCIES) */
+  bands10?: number[];
+}
+
+export interface BassBoostConfig {
+  enabled: boolean;
+  db: number; // 0..+12 dB at 75 Hz lowshelf
 }
 
 export interface PolarityConfig {
@@ -58,6 +82,7 @@ export interface AudioFilterChain {
   compressor: CompressorConfig;
   limiter: LimiterConfig;
   eq: EqualizerConfig;
+  bassBoost?: BassBoostConfig;
   polarity: PolarityConfig;
 }
 
@@ -88,7 +113,14 @@ export const DEFAULT_AUDIO_FILTERS: AudioFilterChain = {
   expander: { enabled: false, thresholdDb: -36, ratio: 2.5 },
   compressor: { enabled: false, thresholdDb: -18, ratio: 4, attackMs: 10, releaseMs: 120 },
   limiter: { enabled: false, thresholdDb: -1, releaseMs: 60 },
-  eq: { enabled: false, lowDb: 0, midDb: 0, highDb: 0 },
+  eq: {
+    enabled: false,
+    lowDb: 0,
+    midDb: 0,
+    highDb: 0,
+    bands10: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  },
+  bassBoost: { enabled: false, db: 4 },
   polarity: { inverted: false },
 };
 
@@ -110,7 +142,11 @@ export function createDefaultTrackSettings(
       expander: { ...DEFAULT_AUDIO_FILTERS.expander },
       compressor: { ...DEFAULT_AUDIO_FILTERS.compressor },
       limiter: { ...DEFAULT_AUDIO_FILTERS.limiter },
-      eq: { ...DEFAULT_AUDIO_FILTERS.eq },
+      eq: {
+        ...DEFAULT_AUDIO_FILTERS.eq,
+        bands10: [...(DEFAULT_AUDIO_FILTERS.eq.bands10 ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+      },
+      bassBoost: { ...(DEFAULT_AUDIO_FILTERS.bassBoost ?? { enabled: false, db: 4 }) },
       polarity: { ...DEFAULT_AUDIO_FILTERS.polarity },
     },
   };

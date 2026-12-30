@@ -74,6 +74,16 @@ export interface StudioSource {
   textAlign?: 'left' | 'center' | 'right';
   outlineColor?: string;
   outlineWidth?: number;
+  animationMode?: 'none' | 'pulse' | 'slide_in' | 'ticker' | 'credits';
+  animationStartedAtMs?: number;
+  timerConfig?: {
+    mode: 'stopwatch' | 'countdown' | 'clock';
+    running: boolean;
+    startedAtMs: number;
+    accumulatedMs: number;
+    targetDurationMs: number;
+    prefix?: string;
+  };
 
   // Color
   colorHex?: string;

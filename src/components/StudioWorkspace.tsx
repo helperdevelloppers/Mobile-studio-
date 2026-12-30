@@ -23,6 +23,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Puzzle,
   QrCode,
   Radio,
   RectangleHorizontal,
@@ -135,6 +136,8 @@ interface StudioWorkspaceProps {
   onOpenMixerTab: () => void;
   onOpenWifiMulticam?: () => void;
   wifiCamerasCount?: number;
+  onOpenPlugins?: () => void;
+  pluginsActiveCount?: number;
   onToggleTrackMute: (trackId: string) => void;
   onChangeTrackVolume: (trackId: string, volume: number) => void;
   // Transition / Régie props
@@ -443,6 +446,22 @@ export function StudioWorkspace(props: StudioWorkspaceProps) {
                 {(props.wifiCamerasCount ?? 0) > 0 && (
                   <span className="rounded-full bg-[#22c55e] px-1.5 py-0.5 font-mono text-[9px] font-bold leading-none text-[#052e16]">
                     {props.wifiCamerasCount}
+                  </span>
+                )}
+              </button>
+            )}
+            {props.onOpenPlugins && (
+              <button
+                type="button"
+                onClick={props.onOpenPlugins}
+                title="Ouvrir le gestionnaire de plugins, la boutique et l’import ZIP"
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#151520] px-2.5 text-xs font-semibold whitespace-nowrap text-[#c4b5fd] ring-1 ring-[#7c3aed]/45 transition-colors hover:bg-[#7c3aed]/20 hover:text-white land-short:min-h-[26px] land-short:px-2 land-short:text-[11px]"
+              >
+                <Puzzle className="h-3.5 w-3.5 shrink-0 land-short:h-3 land-short:w-3" />
+                <span>Plugins</span>
+                {(props.pluginsActiveCount ?? 0) > 0 && (
+                  <span className="rounded-full bg-[#7c3aed] px-1.5 py-0.5 font-mono text-[9px] font-bold leading-none text-white">
+                    {props.pluginsActiveCount}
                   </span>
                 )}
               </button>

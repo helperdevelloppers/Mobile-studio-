@@ -3,9 +3,12 @@ export type StudioMode = 'simple' | 'studio' | 'multiview';
 export type TransitionType =
   | 'cut'
   | 'fade'
+  | 'dissolve'
   | 'dip_color'
   | 'slide'
+  | 'push'
   | 'wipe'
+  | 'zoom'
   | 'luma_wipe'
   | 'stinger';
 
@@ -38,10 +41,13 @@ export interface TransitionCatalogItem {
 
 export const TRANSITION_CATALOG: TransitionCatalogItem[] = [
   { type: 'cut', label: 'Cut', supportsTBar: false },
-  { type: 'fade', label: 'Fondu', supportsTBar: true },
+  { type: 'fade', label: 'Fondu / Crossfade', supportsTBar: true },
+  { type: 'dissolve', label: 'Dissolve', supportsTBar: true },
   { type: 'dip_color', label: 'Fondu couleur', supportsTBar: true },
   { type: 'slide', label: 'Glissement', supportsTBar: true },
+  { type: 'push', label: 'Push', supportsTBar: true },
   { type: 'wipe', label: 'Balayage', supportsTBar: true },
+  { type: 'zoom', label: 'Zoom', supportsTBar: true },
   { type: 'luma_wipe', label: 'Luma Wipe', supportsTBar: true },
   {
     type: 'stinger',

@@ -1,6 +1,7 @@
 import {
   createDefaultTrackSettings,
   dbToLinear,
+  EQ_10_FREQUENCIES,
   type AudioFilterChain,
   type AudioTrackSettings,
   type MonitorMode,
@@ -38,6 +39,8 @@ interface TrackDspChain {
   eqLow: BiquadFilterNode;
   eqMid: BiquadFilterNode;
   eqHigh: BiquadFilterNode;
+  bassBoostNode: BiquadFilterNode;
+  eqBands10: BiquadFilterNode[];
   compressorNode: DynamicsCompressorNode;
   limiterNode: DynamicsCompressorNode;
   faderNode: GainNode;
@@ -260,7 +263,15 @@ export class AudioCaptureEngine {
             expander: { ...initialSettings.filters.expander },
             compressor: { ...initialSettings.filters.compressor },
             limiter: { ...initialSettings.filters.limiter },
-            eq: { ...initialSettings.filters.eq },
+            eq: {
+              ...initialSettings.filters.eq,
+              bands10: initialSettings.filters.eq.bands10
+                ? [...initialSettings.filters.eq.bands10]
+                : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            },
+            bassBoost: initialSettings.filters.bassBoost
+              ? { ...initialSettings.filters.bassBoost }
+              : { enabled: false, db: 4 },
             polarity: { ...initialSettings.filters.polarity },
           },
         }
@@ -298,6 +309,19 @@ export class AudioCaptureEngine {
     eqHigh.type = 'highshelf';
     eqHigh.frequency.value = 6000;
 
+    const bassBoostNode = ctx.createBiquadFilter();
+    bassBoostNode.type = 'lowshelf';
+    bassBoostNode.frequency.value = 75;
+
+    const eqBands10: BiquadFilterNode[] = EQ_10_FREQUENCIES.map((freq, idx) => {
+      const band = ctx.createBiquadFilter();
+      band.type = idx === 0 ? 'lowshelf' : idx === EQ_10_FREQUENCIES.length - 1 ? 'highshelf' : 'peaking';
+      band.frequency.value = freq;
+      band.Q.value = 1.4;
+      band.gain.value = 0;
+      return band;
+    });
+
     const compressorNode = ctx.createDynamicsCompressor();
     const limiterNode = ctx.createDynamicsCompressor();
     const faderNode = ctx.createGain();
@@ -317,10 +341,16 @@ export class AudioCaptureEngine {
     highPassNode.connect(lowPassNode);
     lowPassNode.connect(preDynamicsAnalyser);
     lowPassNode.connect(dynamicsEnvGain);
-    dynamicsEnvGain.connect(eqLow);
+    dynamicsEnvGain.connect(bassBoostNode);
+    bassBoostNode.connect(eqLow);
     eqLow.connect(eqMid);
     eqMid.connect(eqHigh);
-    eqHigh.connect(compressorNode);
+    let eqTail: AudioNode = eqHigh;
+    for (const band of eqBands10) {
+      eqTail.connect(band);
+      eqTail = band;
+    }
+    eqTail.connect(compressorNode);
     compressorNode.connect(limiterNode);
     limiterNode.connect(faderNode);
     faderNode.connect(meterAnalyser);
@@ -343,6 +373,8 @@ export class AudioCaptureEngine {
       eqLow,
       eqMid,
       eqHigh,
+      bassBoostNode,
+      eqBands10,
       compressorNode,
       limiterNode,
       faderNode,
@@ -391,9 +423,22 @@ export class AudioCaptureEngine {
       chain.lowPassNode.frequency.setTargetAtTime(22000, now, 0.01);
     }
 
+    chain.bassBoostNode.gain.setTargetAtTime(
+      f.bassBoost?.enabled ? Math.max(0, Math.min(12, f.bassBoost.db)) : 0,
+      now,
+      0.01
+    );
+
     chain.eqLow.gain.setTargetAtTime(f.eq.enabled ? f.eq.lowDb : 0, now, 0.01);
     chain.eqMid.gain.setTargetAtTime(f.eq.enabled ? f.eq.midDb : 0, now, 0.01);
     chain.eqHigh.gain.setTargetAtTime(f.eq.enabled ? f.eq.highDb : 0, now, 0.01);
+    const bands10 = f.eq.bands10;
+    for (let i = 0; i < chain.eqBands10.length; i++) {
+      const val = f.eq.enabled && bands10 && typeof bands10[i] === 'number'
+        ? Math.max(-12, Math.min(12, bands10[i]))
+        : 0;
+      chain.eqBands10[i].gain.setTargetAtTime(val, now, 0.01);
+    }
 
     if (f.compressor.enabled) {
       chain.compressorNode.threshold.setTargetAtTime(f.compressor.thresholdDb, now, 0.01);
@@ -528,6 +573,10 @@ export class AudioCaptureEngine {
       chain.eqLow.disconnect();
       chain.eqMid.disconnect();
       chain.eqHigh.disconnect();
+      chain.bassBoostNode.disconnect();
+      for (const band of chain.eqBands10) {
+        band.disconnect();
+      }
       chain.compressorNode.disconnect();
       chain.limiterNode.disconnect();
       chain.faderNode.disconnect();
@@ -679,6 +728,12 @@ export class AudioCaptureEngine {
       chain.lastPeakHoldTime = res.lastHoldTime;
       out[id] = { metrics: res.metrics, gateClosed: chain.gateClosed };
     }
+    return out;
+  }
+
+  public getMasterFrequencyData(): Uint8Array {
+    const out = new Uint8Array(this.masterAnalyser.frequencyBinCount);
+    this.masterAnalyser.getByteFrequencyData(out);
     return out;
   }
 
